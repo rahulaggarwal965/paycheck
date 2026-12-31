@@ -5,6 +5,9 @@ defaults:
   - payroll: default
   - taxes: default
   - rsu: default
+  # Employer-specific terms kept out of the repo (conf/employer/ is gitignored),
+  # e.g. payroll.group_term_life and payroll.payroll_cutoff_days
+  - optional employer: default
   - _self_
 
 version: 2

@@ -23,6 +23,9 @@ trading = [
     "pandas_market_calendars>=4.0.0",
 ]
 
+[tool.uv.sources]
+python-taxes = { git = "https://github.com/rahulaggarwal965/python-taxes", branch = "annual-tax" }
+
 [build-system]
 requires = ["uv_build>=0.8.2,<0.9.0"]
 build-backend = "uv_build"

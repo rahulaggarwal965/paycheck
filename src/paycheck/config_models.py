@@ -12,6 +12,7 @@ class PersonConfig(BaseModel):
     state: str = Field(default="CA", description="State abbreviation")
     filing_status: Literal["single", "married_filing_jointly", "married_filing_separately", "head_of_household"] = "single"
     start_date: date = Field(description="Employment start date")
+    birth_year: Optional[int] = Field(default=None, description="Birth year: IRS Table I prices group term life by age on Dec 31 of each year")
 
 
 class CalendarConfig(BaseModel):
@@ -46,16 +47,34 @@ class LimitsConfig(BaseModel):
 
 
 class MatchTier(BaseModel):
-    """Employer match tier configuration."""
+    """Employer match tier configuration.
+
+    ``up_to_usd`` is the *width* of the tier, not a cumulative threshold.
+    Tiers of [1.00 up_to 6000, 0.50 up_to 11000] mean "100% of the first
+    $6,000 deferred, then 50% of the next $11,000" — a maximum match of
+    $11,500, reached once $17,000 has been deferred.
+    """
     match_rate: float = Field(ge=0.0, le=2.0, description="Match rate (e.g., 1.0 for 100%)")
-    up_to_usd: PositiveFloat = Field(description="Dollar amount up to which this rate applies")
+    up_to_usd: PositiveFloat = Field(description="Width of this tier in dollars of employee deferrals (not a cumulative threshold)")
 
 
 class EmployerMatchConfig(BaseModel):
     """Employer match configuration."""
     mode: Literal["tiers", "none"] = "tiers"
-    apply_only_to_employee_deferrals: bool = Field(default=True, description="Match only pretax+Roth deferrals")
+    apply_only_to_employee_deferrals: bool = Field(default=True, description="Match only pretax+Roth deferrals (only True is implemented)")
     tiers: List[MatchTier] = Field(default_factory=list, description="Match tiers")
+
+    @field_validator("apply_only_to_employee_deferrals")
+    @classmethod
+    def validate_match_base(cls, v):
+        # The engine always computes the match from pretax + Roth deferrals.
+        # Reject False rather than silently ignoring it.
+        if not v:
+            raise ValueError(
+                "apply_only_to_employee_deferrals=false is not implemented: the "
+                "employer match is always computed from pretax + Roth deferrals"
+            )
+        return v
 
     @field_validator("tiers")
     @classmethod
@@ -71,17 +90,27 @@ class ESPPOfferingConfig(BaseModel):
     first_offer_date: Optional[date] = Field(default=None, description="First offering date")
 
 
+class ESPPWithdrawal(BaseModel):
+    """Withdrawing from the ESPP, and optionally re-enrolling in a later offering."""
+    withdraw_date: date = Field(description="Withdraw on this day: paychecks after it deduct nothing, and the balance is refunded on the first paycheck whose payroll run sees the withdrawal")
+    reenroll_date: Optional[date] = Field(default=None, description="Join the offering that starts this day (a purchase period's first day), at its first close; paychecks from then on deduct again")
+
+
 class ESPPConfig(BaseModel):
     """Employee Stock Purchase Plan configuration."""
     enabled: bool = False
     discount_pct: float = Field(default=0.15, ge=0.0, le=0.5, description="Discount percentage")
-    annual_limit_usd: PositiveFloat = Field(default=21250, description="Annual contribution limit")
-    limit_mode: Literal["contribution_usd", "fmv_usd"] = "contribution_usd"
+    annual_limit_usd: PositiveFloat = Field(default=21250, description="Annual purchase limit, measured as limit_mode says")
+    limit_mode: Literal["contribution_usd", "fmv_usd"] = Field(default="contribution_usd", description=(
+        "contribution_usd: contributions per calendar year, and payroll stops withholding at the limit. "
+        "fmv_usd (IRC section 423): shares bought per calendar year x their subscription price; payroll withholds "
+        "the full election, and contributions the limit leaves unspent are refunded on the next paycheck"))
     max_contribution_pct: float = Field(default=0.25, ge=0.01, le=1.0, description="Maximum ESPP contribution percentage")
     allow_fractional_shares: bool = False
     purchase_months: List[int] = Field(default=[2, 8], description="Purchase months")
     purchase_day_rule: Literal["last_trading_day", "15th", "last_day"] = "last_trading_day"
     offering: ESPPOfferingConfig = Field(default_factory=ESPPOfferingConfig)
+    withdrawals: List[ESPPWithdrawal] = Field(default_factory=list, description="Withdrawals, each with an optional re-enrollment")
 
     @field_validator("purchase_months")
     @classmethod
@@ -91,39 +120,99 @@ class ESPPConfig(BaseModel):
         return sorted(v)
 
 
+# A sign-on 401(k) percentage: an explicit rate, or "optimal" to track whatever
+# rate the first paycheck uses. The bonus and the first paycheck land at
+# essentially the same time, so tying them keeps the deferral rate consistent
+# and lets the optimizer count the bonus toward the annual contribution budget.
+SignOnPct = Union[float, Literal["optimal"]]
+
+
 class FirstYearAdjustments(BaseModel):
     """First year adjustments (sign-on bonus, relocation, etc.)."""
     sign_on_bonus: float = Field(default=0.0, ge=0.0, description="Sign-on bonus amount")
-    sign_on_pretax_401k_pct: float = Field(default=0.0, ge=0.0, le=1.0, description="Pre-tax 401(k) contribution pct for sign-on bonus")
-    sign_on_roth_401k_pct: float = Field(default=0.0, ge=0.0, le=1.0, description="Roth 401(k) contribution pct for sign-on bonus")
-    sign_on_aftertax_401k_pct: float = Field(default=0.0, ge=0.0, le=1.0, description="After-tax 401(k) contribution pct for sign-on bonus")
+    sign_on_pretax_401k_pct: SignOnPct = Field(default=0.0, description="Pre-tax 401(k) pct for the sign-on bonus, or 'optimal' to match the first paycheck")
+    sign_on_roth_401k_pct: SignOnPct = Field(default=0.0, description="Roth 401(k) pct for the sign-on bonus, or 'optimal' to match the first paycheck")
+    sign_on_aftertax_401k_pct: SignOnPct = Field(default=0.0, description="After-tax 401(k) pct for the sign-on bonus, or 'optimal' to match the first paycheck")
+
+    @field_validator(
+        "sign_on_pretax_401k_pct", "sign_on_roth_401k_pct",
+        "sign_on_aftertax_401k_pct", mode="before",
+    )
+    @classmethod
+    def validate_sign_on_pct(cls, v):
+        if isinstance(v, str):
+            if v != "optimal":
+                raise ValueError("String value must be 'optimal'")
+            return v
+        if not 0.0 <= float(v) <= 1.0:
+            raise ValueError("Percentage must be between 0.0 and 1.0")
+        return float(v)
     relocation_taxed: float = Field(default=0.0, ge=0.0, description="Taxed relocation amount")
-    relocation_itemized: float = Field(default=0.0, ge=0.0, description="Itemized relocation amount")
-    relocation_tax_advantaged: float = Field(default=0.0, ge=0.0, description="Tax-advantaged relocation amount")
+    relocation_itemized: float = Field(default=0.0, ge=0.0, description="Net relocation benefit; the employer grosses it up and withholds at supplemental rates")
+    relocation_tax_advantaged: float = Field(default=0.0, ge=0.0, description="Net relocation benefit; the employer grosses it up and withholds at supplemental rates")
     espp_eligibility_date: Optional[date] = Field(default=None, description="ESPP eligibility date")
 
 
-class ContributionSchedule(BaseModel):
-    """Contribution schedule configuration."""
-    pretax_401k_pct: Union[float, List[float]] = Field(default=0.0, description="Pre-tax 401(k) percentages")
-    roth_401k_pct: Union[float, List[float]] = Field(default=0.0, description="Roth 401(k) percentages")
-    aftertax_401k_pct: Union[float, List[float]] = Field(default=0.0, description="After-tax 401(k) percentages")
-    espp_pct: Union[float, List[float]] = Field(default=0.0, description="ESPP percentages")
+class DesiredContributions(BaseModel):
+    """Desired annual contribution targets for the optimizer.
 
-    @field_validator("pretax_401k_pct", "roth_401k_pct", "aftertax_401k_pct", "espp_pct")
+    Each field can be:
+    - None: derive target from config rates (current behavior)
+    - A dollar amount: use that as the target (capped to applicable limit)
+    - "limit": set to the applicable IRS/plan limit
+    """
+    pretax_401k: Optional[Union[float, Literal["limit"]]] = None
+    roth_401k: Optional[Union[float, Literal["limit"]]] = None
+    aftertax_401k: Optional[Union[float, Literal["limit"]]] = None
+    espp: Optional[Union[float, Literal["limit"]]] = None
+
+
+# Type for contribution schedule fields: a float, a list of floats
+# with optional trailing "optimal", or bare "optimal".
+ScheduleValue = Union[float, List[Union[float, str]], str]
+
+
+class ContributionSchedule(BaseModel):
+    """Contribution schedule configuration.
+
+    Each field can be a single float, a list of floats, or include the string
+    "optimal" to let the optimizer compute balanced rates for those periods.
+    "optimal" may be the entire value or the last element of a list.
+    """
+    pretax_401k_pct: ScheduleValue = Field(default=0.0, description="Pre-tax 401(k) percentages")
+    roth_401k_pct: ScheduleValue = Field(default=0.0, description="Roth 401(k) percentages")
+    aftertax_401k_pct: ScheduleValue = Field(default=0.0, description="After-tax 401(k) percentages")
+    espp_pct: ScheduleValue = Field(default=0.0, description="ESPP percentages")
+
+    @field_validator("pretax_401k_pct", "roth_401k_pct", "aftertax_401k_pct", "espp_pct", mode="before")
     @classmethod
     def validate_percentages(cls, v):
+        if isinstance(v, str):
+            if v != "optimal":
+                raise ValueError("String value must be 'optimal'")
+            return v
         if isinstance(v, (int, float)):
-            if not 0.0 <= v <= 1.0:
+            if not 0.0 <= float(v) <= 1.0:
                 raise ValueError("Percentage must be between 0.0 and 1.0")
+            return float(v)
+        if isinstance(v, list):
+            for i, item in enumerate(v):
+                if isinstance(item, str):
+                    if item != "optimal":
+                        raise ValueError(f"String value at index {i} must be 'optimal'")
+                elif isinstance(item, (int, float)):
+                    if not 0.0 <= float(item) <= 1.0:
+                        raise ValueError(f"Percentage at index {i} must be between 0.0 and 1.0")
+                else:
+                    raise ValueError(f"Invalid type at index {i}: {type(item)}")
             return v
-        elif isinstance(v, list):
-            for pct in v:
-                if not 0.0 <= pct <= 1.0:
-                    raise ValueError("All percentages must be between 0.0 and 1.0")
-            return v
-        else:
-            raise ValueError("Percentage must be a float or list of floats")
+        raise ValueError("Must be a float, list, or 'optimal'")
+
+
+class GroupTermLifeConfig(BaseModel):
+    """Employer-paid basic life insurance; coverage over $50k is imputed income
+    at the IRS Table I rate for person.birth_year's age on Dec 31."""
+    coverage_multiple: PositiveFloat = Field(description="Coverage as a multiple of annual base salary (rounded up to the next $1,000)")
 
 
 class PayrollConfig(BaseModel):
@@ -132,7 +221,11 @@ class PayrollConfig(BaseModel):
     state: str = Field(default="CA", description="State for payroll taxes")
     extra_income_per_period: Union[float, List[float]] = Field(default=0.0, description="Extra income per pay period (scalar or per-period list)")
     health_deductions_per_period: Union[float, List[float]] = Field(default=0.0, description="Health insurance deductions per period (scalar or per-period list)")
-    group_term_life_per_period: Union[float, List[float]] = Field(default=0.0, description="Group term life insurance per period (scalar or per-period list)")
+    group_term_life_per_period: Union[float, List[float]] = Field(default=0.0, description="Group term life insurance per period (scalar or per-period list); ignored when group_term_life is set")
+    group_term_life: Optional[GroupTermLifeConfig] = Field(default=None, description="Derive group term life imputed income from each paycheck's salary and person.birth_year, so raises and birthdays update it; null to use group_term_life_per_period")
+    min_take_home_per_period: float = Field(default=0.0, description="Floor on per-period take-home pay; the optimizer will not assign contributions that push a paycheck below this")
+    payroll_cutoff_days: int = Field(default=0, ge=0, description="Days before payday that a payroll run closes. An off-cycle check (RSU vest, bonus) paid after the cutoff reaches the next paycheck instead: its YTD FICA wages and its RSU excess-tax refund")
+    desired_contributions: DesiredContributions = Field(default_factory=DesiredContributions)
     contribution_schedule: ContributionSchedule = Field(default_factory=ContributionSchedule)
     employer_match: EmployerMatchConfig = Field(default_factory=EmployerMatchConfig)
     espp: ESPPConfig = Field(default_factory=ESPPConfig)
@@ -149,7 +242,7 @@ class FederalTaxConfig(BaseModel):
 class StateTaxConfig(BaseModel):
     """State tax configuration."""
     code: str = Field(default="CA", description="State code")
-    method: Literal["tenforty_annualized", "withholding_flat"] = "tenforty_annualized"
+    method: Literal["python_taxes", "tenforty_annualized", "withholding_flat"] = "python_taxes"
 
 
 class FICATaxConfig(BaseModel):
@@ -161,7 +254,9 @@ class FICATaxConfig(BaseModel):
 class SupplementalTaxConfig(BaseModel):
     """Supplemental tax rates configuration."""
     rsu_withholding_rate: float = Field(default=0.37, ge=0.0, le=1.0, description="RSU withholding rate")
-    bonus_withholding_rate: float = Field(default=0.22, ge=0.0, le=1.0, description="Bonus withholding rate")
+    bonus_withholding_rate: float = Field(default=0.22, ge=0.0, le=1.0, description="Federal supplemental (bonus) withholding rate")
+    ca_bonus_withholding_rate: float = Field(default=0.1023, ge=0.0, le=1.0, description="CA withholding rate on bonuses and awards")
+    ca_other_withholding_rate: float = Field(default=0.066, ge=0.0, le=1.0, description="CA withholding rate on other supplemental pay (e.g. relocation)")
 
 
 class CATaxConfig(BaseModel):
@@ -267,10 +362,24 @@ class Raise(BaseModel):
     salary_annual: PositiveFloat = Field(description="New annual salary")
 
 
+class SupplementalPayment(BaseModel):
+    """A one-off payment withheld at flat supplemental rates (award, bonus, relocation benefit)."""
+    pay_date: date = Field(description="Date paid")
+    amount: float = Field(gt=0.0, description="Gross pay, or the net amount when gross_up is set")
+    description: str = Field(default="Supplemental pay", description="Label in the outputs")
+    kind: Literal["bonus", "relocation"] = Field(
+        default="bonus",
+        description="bonus: CA bonus withholding rate; relocation: CA other-supplemental rate",
+    )
+    gross_up: bool = Field(default=False, description="amount is what's left after withholding; the employer pays the grossed-up gross")
+    paid_to_vendor: bool = Field(default=False, description="Paid on your behalf (imputed income): taxable, but the net amount isn't paid to you")
+
+
 class PerYearOverrides(BaseModel):
     """Per-year configuration overrides for multi-year projections."""
     salary_annual: Optional[PositiveFloat] = Field(default=None, description="Override annual salary")
     raises: Optional[List["Raise"]] = Field(default=None, description="Mid-year salary raises with effective dates")
+    desired_contributions: Optional[DesiredContributions] = Field(default=None, description="Override desired contribution targets")
     contribution_schedule: Optional[ContributionSchedule] = Field(default=None, description="Override contribution schedule")
     limits: Optional[LimitsConfig] = Field(default=None, description="Override IRS limits")
     tax_year: Optional[int] = Field(default=None, description="Override tax year (defaults to calendar year)")
@@ -278,7 +387,9 @@ class PerYearOverrides(BaseModel):
     extra_income_per_period: Optional[Union[float, List[float]]] = Field(default=None, description="Override extra income per period (scalar or per-period list)")
     health_deductions_per_period: Optional[Union[float, List[float]]] = Field(default=None, description="Override health deductions per period (scalar or per-period list)")
     group_term_life_per_period: Optional[Union[float, List[float]]] = Field(default=None, description="Override group term life per period (scalar or per-period list)")
+    min_take_home_per_period: Optional[float] = Field(default=None, description="Override the per-period take-home floor")
     first_year_adjustments: Optional[FirstYearAdjustments] = Field(default=None, description="Override first year adjustments")
+    supplemental_payments: Optional[List[SupplementalPayment]] = Field(default=None, description="One-off payments this year (awards, bonuses, relocation benefits)")
 
 
 class OutputWriteConfig(BaseModel):
@@ -288,6 +399,7 @@ class OutputWriteConfig(BaseModel):
     per_year: bool = True
     espp: bool = True
     rsu: bool = True
+    total_comp: bool = True
 
 
 class OutputsConfig(BaseModel):

@@ -2,12 +2,15 @@
 
 from dataclasses import dataclass
 from datetime import date
-from typing import Optional, Literal, Dict, Any
+from typing import Optional, Literal, Dict, Any, List, Tuple
 from decimal import Decimal, ROUND_HALF_UP
 import logging
 
+from paycheck.money import cents
+
 try:
     from python_taxes.federal import income, social_security, medicare
+    from python_taxes.state.ca.income import employer_withholding as ca_income_withholding
     from tenforty import evaluate_return
 except ImportError as e:
     logging.error(f"Required tax libraries not available: {e}")
@@ -18,13 +21,19 @@ except ImportError as e:
             return float(amount) * 0.12  # Rough estimate
     
     class MockSS:
+        wage_limit = {2025: Decimal("176100")}
+
         @staticmethod
-        def withholding(amount, tax_year=2025):
+        def withholding(amount, taxable_wages_ytd=Decimal("0"), tax_year=2025):
             return float(amount) * 0.062
     
     class MockMedicare:
+        STANDARD_PERCENT = Decimal("0.0145")
+        ADDITIONAL_PERCENT = Decimal("0.009")
+        DEFAULT_THRESHOLD = Decimal("200000")
+
         @staticmethod
-        def required_withholding(amount):
+        def required_withholding(amount, taxable_wages_ytd=Decimal("0")):
             return float(amount) * 0.0145
     
     def evaluate_return(**kwargs):
@@ -58,6 +67,16 @@ class TaxEvent:
     method: Literal["inherit", "python_taxes", "tenforty_annualized", "withholding_flat"] = "inherit"
     override_flat_rate: Optional[float] = None
     supplemental_withholding: Optional[Dict[str, float]] = None  # {federal_rate, state_rate}
+
+
+@dataclass
+class FicaCheck:
+    """One check's FICA wages and the wages each FICA tax was withheld on."""
+    check_date: date
+    offcycle: bool             # RSU vest, bonus or other check outside regular payroll
+    wages: float
+    ss_wages: float            # negative when Social Security was refunded
+    additional_medicare_wages: float
 
 
 @dataclass
@@ -100,12 +119,17 @@ class UnifiedTaxEngine:
         self.ytd_medicare_wages = 0.0
         self.ytd_federal_withheld = 0.0
         self.ytd_state_withheld = 0.0
-        
+        self.fica_checks: List[FicaCheck] = []
+
+        # Days before a pay date that its payroll run closes
+        self.payroll_cutoff_days = config.payroll.payroll_cutoff_days
+
         # Tax year
         self.tax_year = config.taxes.tax_year
 
-        # Resolved tax year for python-taxes (may differ if current year unsupported)
-        self._resolved_python_taxes_year: Optional[int] = None
+        # Resolved tax year per python-taxes jurisdiction (may differ if current year unsupported)
+        self._resolved_python_taxes_years: Dict[str, int] = {}
+        self._resolved_ss_year: Optional[int] = None
 
         # Pay frequency for python-taxes
         self.pay_frequency = self._get_python_taxes_frequency(config.calendar.pay_frequency)
@@ -129,43 +153,75 @@ class UnifiedTaxEngine:
         }
         return frequency_map.get(pay_frequency, "semimonthly")
     
-    def _resolve_python_taxes_year(self) -> int:
-        """Find the best available tax year for python-taxes.
+    def _resolve_python_taxes_year(self, jurisdiction: Literal["federal", "ca"]) -> int:
+        """Find the best available tax year for a python-taxes jurisdiction.
 
         Tries the configured tax_year first, then falls back to previous years.
-        Caches the result so the probe only runs once per tax year.
+        Federal (Pub 15-T) and CA (DE 44) tables publish on different dates, so
+        each jurisdiction resolves on its own. Caches the result so the probe
+        only runs once per tax year.
+
+        Args:
+            jurisdiction: Which python-taxes withholding tables to probe
 
         Returns:
             The best available tax year supported by python-taxes.
         """
-        if self._resolved_python_taxes_year is not None:
-            return self._resolved_python_taxes_year
+        if jurisdiction in self._resolved_python_taxes_years:
+            return self._resolved_python_taxes_years[jurisdiction]
+
+        withholding = income.employer_withholding if jurisdiction == "federal" else ca_income_withholding
 
         # Probe up to 3 years back
+        resolved = self.tax_year
         for year in range(self.tax_year, self.tax_year - 4, -1):
             try:
-                income.employer_withholding(
-                    Decimal("1000.00"),
-                    pay_frequency=self.pay_frequency,
-                    tax_year=year,
-                )
-                if year != self.tax_year:
-                    logger.warning(
-                        f"python-taxes does not support tax year {self.tax_year}, "
-                        f"falling back to {year} tax tables"
-                    )
-                self._resolved_python_taxes_year = year
-                return year
+                withholding(Decimal("1000.00"), pay_frequency=self.pay_frequency, tax_year=year)
             except Exception:
                 continue
+            if year != self.tax_year:
+                logger.warning(
+                    f"python-taxes does not support {jurisdiction} tax year {self.tax_year}, "
+                    f"falling back to {year} tax tables"
+                )
+            resolved = year
+            break
+        else:
+            # Nothing worked — fall back to configured year (will use flat rates)
+            logger.warning(
+                f"No supported python-taxes {jurisdiction} year found near {self.tax_year}, "
+                f"flat-rate fallback will be used"
+            )
 
-        # Nothing worked — fall back to configured year (will use flat rates)
-        logger.warning(
-            f"No supported python-taxes year found near {self.tax_year}, "
-            f"flat-rate fallback will be used"
-        )
-        self._resolved_python_taxes_year = self.tax_year
-        return self.tax_year
+        self._resolved_python_taxes_years[jurisdiction] = resolved
+        return resolved
+
+    def _resolve_ss_year(self) -> int:
+        """Find the year whose Social Security wage base applies to tax_year.
+
+        python-taxes' update tool pulls each year's wage base from the SSA's
+        Federal Register COLA notice into ``social_security.wage_limit``. If
+        tax_year isn't there yet, fall back to the latest earlier year, which
+        understates the cap until python-taxes is upgraded.
+
+        Returns:
+            A year present in python-taxes' wage_limit table.
+        """
+        if self._resolved_ss_year is not None:
+            return self._resolved_ss_year
+
+        known = sorted(social_security.wage_limit)
+        if self.tax_year in social_security.wage_limit:
+            year = self.tax_year
+        else:
+            year = max((y for y in known if y <= self.tax_year), default=known[0])
+            logger.warning(
+                f"python-taxes has no Social Security wage base for {self.tax_year}, "
+                f"using {year}'s ${social_security.wage_limit[year]:,}. "
+                f"Upgrade python-taxes once the new year is added."
+            )
+        self._resolved_ss_year = year
+        return year
 
     def _get_annual_periods(self) -> int:
         """Get number of pay periods per year based on frequency.
@@ -201,8 +257,7 @@ class UnifiedTaxEngine:
         # Compute each tax component
         federal_withholding = self._compute_federal_tax(event, tax_bases["federal"])
         state_withholding = self._compute_state_tax(event, tax_bases["state"])
-        social_security = self._compute_social_security(event, tax_bases["fica"])
-        medicare = self._compute_medicare(event, tax_bases["fica"])
+        social_security, medicare = self._compute_fica(event, tax_bases["fica"])
         ca_voluntary_tax = self._compute_ca_voluntary_tax(event, tax_bases["ca_voluntary"])
         
         # Calculate totals
@@ -231,7 +286,43 @@ class UnifiedTaxEngine:
             ytd_federal_withheld=self.ytd_federal_withheld,
             ytd_state_withheld=self.ytd_state_withheld
         )
-    
+
+    def process_offcycle_fica(self, gross_amount: float, check_date: date) -> Tuple[float, float]:
+        """Compute FICA on an off-cycle check (an RSU vest) and count it toward YTD FICA wages.
+
+        RSU income shares the Social Security wage base with salary, so vests
+        must flow through the same YTD tracking as paychecks, in date order.
+        Federal/state withholding on vests stays with the RSU engine's flat rates.
+
+        Args:
+            gross_amount: FICA wages on the check (vest FMV x shares)
+            check_date: Date of the check
+
+        Returns:
+            Tuple of (social_security, medicare)
+        """
+        event = TaxEvent(kind="rsu", gross_amount=gross_amount, event_date=check_date)
+        return self._compute_fica(event, gross_amount)
+
+    def payroll_run_includes(self, check_date: date, pay_date: date) -> bool:
+        """Whether the payroll run for ``pay_date`` sees an off-cycle check.
+
+        Payroll closes ``payroll_cutoff_days`` before payday. A check paid
+        after that (say a vest six days before payday, with a 7-day cutoff)
+        reaches the next paycheck: its FICA wages and any RSU excess-tax
+        refund.
+        """
+        return (pay_date - check_date).days >= self.payroll_cutoff_days
+
+    def seed_ytd_from(self, other: "UnifiedTaxEngine") -> None:
+        """Copy another engine's year-to-date state, for scratch estimates."""
+        self.ytd_wages = other.ytd_wages
+        self.ytd_ss_wages = other.ytd_ss_wages
+        self.ytd_medicare_wages = other.ytd_medicare_wages
+        self.ytd_federal_withheld = other.ytd_federal_withheld
+        self.ytd_state_withheld = other.ytd_state_withheld
+        self.fica_checks = list(other.fica_checks)
+
     def _calculate_tax_bases(self, event: TaxEvent) -> Dict[str, float]:
         """Calculate tax bases for different tax types according to the rules.
         
@@ -293,11 +384,12 @@ class UnifiedTaxEngine:
         
         if method == "python_taxes":
             try:
-                resolved_year = self._resolve_python_taxes_year()
+                resolved_year = self._resolve_python_taxes_year("federal")
                 withholding = float(
                     income.employer_withholding(
                         round_decimal(tax_base),
                         pay_frequency=self.pay_frequency,
+                        filing_status=self._get_python_taxes_filing_status("federal"),
                         tax_year=resolved_year,
                     )
                 )
@@ -354,7 +446,25 @@ class UnifiedTaxEngine:
         if method == "inherit":
             method = self.config.taxes.state.method
         
-        if method == "tenforty_annualized":
+        if method == "python_taxes":
+            if self.config.taxes.state.code.upper() != "CA":
+                raise ValueError(f"python_taxes state method only supports CA, got {self.config.taxes.state.code}")
+            try:
+                resolved_year = self._resolve_python_taxes_year("ca")
+                withholding = float(
+                    ca_income_withholding(
+                        round_decimal(tax_base),
+                        pay_frequency=self.pay_frequency,
+                        filing_status=self._get_python_taxes_filing_status("ca"),
+                        tax_year=resolved_year,
+                    )
+                )
+                return max(0.0, withholding)
+            except Exception as e:
+                logger.error(f"Error in python-taxes CA state calculation: {e}")
+                return tax_base * 0.08
+
+        elif method == "tenforty_annualized":
             try:
                 # Annualize the current paycheck value and compute state tax
                 annual_income = tax_base * self._get_annual_periods()
@@ -382,63 +492,64 @@ class UnifiedTaxEngine:
         else:
             raise ValueError(f"Unknown state tax method: {method}")
     
-    def _compute_social_security(self, event: TaxEvent, tax_base: float) -> float:
-        """Compute Social Security tax using python-taxes.
-        
+    def _compute_fica(self, event: TaxEvent, tax_base: float) -> Tuple[float, float]:
+        """Social Security and Medicare on a check, and count it toward YTD FICA wages.
+
+        Each tax is withheld on what the year's wages so far call for, less
+        the wages it was already withheld on, over the checks this one's
+        payroll run sees. A regular paycheck misses off-cycle checks paid
+        after its payroll cutoff, and the next paycheck catches up: it
+        withholds the Additional Medicare skipped and refunds any Social
+        Security collected past the wage base.
+
         Args:
-            event: Tax event
-            tax_base: FICA tax base
-            
+            event: Tax event (``kind == "wages"`` is a regular paycheck)
+            tax_base: FICA wages on the check
+
         Returns:
-            Social Security tax amount
+            Tuple of (social_security, medicare)
         """
-        if not event.apply_fica or not self.config.taxes.fica.social_security or tax_base <= 0:
-            return 0.0
-        
-        try:
-            resolved_year = self._resolve_python_taxes_year()
-            return float(social_security.withholding(round_decimal(tax_base), tax_year=resolved_year))
-        except Exception as e:
-            logger.error(f"Error in python-taxes Social Security calculation: {e}")
-            # Fallback calculation
-            ss_wage_base = 176100  # 2025 limit
-            if self.ytd_ss_wages < ss_wage_base:
-                ss_taxable = min(tax_base, ss_wage_base - self.ytd_ss_wages)
-                return ss_taxable * 0.062
-            return 0.0
-    
-    def _compute_medicare(self, event: TaxEvent, tax_base: float) -> float:
-        """Compute Medicare tax using python-taxes.
-        
-        Args:
-            event: Tax event
-            tax_base: FICA tax base
-            
-        Returns:
-            Medicare tax amount
-        """
-        if not event.apply_fica or not self.config.taxes.fica.medicare or tax_base <= 0:
-            return 0.0
-        
-        try:
-            return float(medicare.required_withholding(round_decimal(tax_base)))
-        except Exception as e:
-            logger.error(f"Error in python-taxes Medicare calculation: {e}")
-            # Fallback calculation
-            medicare_tax = tax_base * 0.0145
-            
-            # Additional Medicare tax (0.9% above threshold)
-            additional_medicare_threshold = 200000  # Single filer
-            new_ytd_medicare = self.ytd_medicare_wages + tax_base
-            if new_ytd_medicare > additional_medicare_threshold:
-                if self.ytd_medicare_wages < additional_medicare_threshold:
-                    additional_base = new_ytd_medicare - additional_medicare_threshold
-                else:
-                    additional_base = tax_base
-                medicare_tax += additional_base * 0.009
-            
-            return medicare_tax
-    
+        if not event.apply_fica or tax_base <= 0:
+            return 0.0, 0.0
+
+        offcycle = event.kind != "wages"
+        seen = [
+            c for c in self.fica_checks
+            if offcycle or not c.offcycle or self.payroll_run_includes(c.check_date, event.event_date)
+        ]
+        seen_wages = sum(c.wages for c in seen) + tax_base
+
+        ss_wages = 0.0
+        social_security_tax = 0.0
+        if self.config.taxes.fica.social_security:
+            ss_year = self._resolve_ss_year()
+            wage_base = float(social_security.wage_limit[ss_year])
+            ss_wages = min(wage_base, seen_wages) - sum(c.ss_wages for c in seen)
+            social_security_tax = float(social_security.withholding(
+                round_decimal(abs(ss_wages)), tax_year=ss_year,
+            ))
+            if ss_wages < 0:
+                social_security_tax = -social_security_tax
+
+        # Employers withhold the extra 0.9% on wages past $200k whatever the filing status
+        additional_wages = 0.0
+        medicare_tax = 0.0
+        if self.config.taxes.fica.medicare:
+            over = max(0.0, seen_wages - float(medicare.DEFAULT_THRESHOLD))
+            additional_wages = max(0.0, over - sum(c.additional_medicare_wages for c in seen))
+            medicare_tax = float((
+                round_decimal(tax_base) * medicare.STANDARD_PERCENT
+                + round_decimal(additional_wages) * medicare.ADDITIONAL_PERCENT
+            ).quantize(Decimal("0.01")))
+
+        self.fica_checks.append(FicaCheck(
+            check_date=event.event_date, offcycle=offcycle, wages=tax_base,
+            ss_wages=ss_wages, additional_medicare_wages=additional_wages,
+        ))
+        self.ytd_ss_wages += tax_base
+        self.ytd_medicare_wages += tax_base
+        return social_security_tax, medicare_tax
+
     def _compute_ca_voluntary_tax(self, event: TaxEvent, tax_base: float) -> float:
         """Compute California voluntary withholding tax.
         
@@ -452,8 +563,30 @@ class UnifiedTaxEngine:
         if self.config.taxes.state.code.upper() != "CA" or tax_base <= 0:
             return 0.0
         
-        return tax_base * self.config.taxes.ca.voluntary_pct
+        return cents(tax_base * self.config.taxes.ca.voluntary_pct)
     
+    def _get_python_taxes_filing_status(self, jurisdiction: Literal["federal", "ca"]) -> str:
+        """Map config filing status to python-taxes format.
+
+        Federal accepts: single, married, separate, hoh
+        CA accepts: single, married, hoh
+        """
+        status = self.config.taxes.federal.filing_status
+        federal_map = {
+            "single": "single",
+            "married_filing_jointly": "married",
+            "married_filing_separately": "separate",
+            "head_of_household": "hoh",
+        }
+        ca_map = {
+            "single": "single",
+            "married_filing_jointly": "married",
+            "married_filing_separately": "single",
+            "head_of_household": "hoh",
+        }
+        mapping = federal_map if jurisdiction == "federal" else ca_map
+        return mapping.get(status, "single")
+
     def _get_tenforty_filing_status(self) -> str:
         """Map filing status to tenforty format.
         
@@ -481,10 +614,6 @@ class UnifiedTaxEngine:
         self.ytd_wages += tax_bases["federal"]  # Use federal tax base for YTD wages
         self.ytd_federal_withheld += federal_withholding
         self.ytd_state_withheld += state_withholding
-        
-        if event.apply_fica:
-            self.ytd_ss_wages += tax_bases["fica"]
-            self.ytd_medicare_wages += tax_bases["fica"]
     
     def update_tax_year(self, year: int) -> None:
         """Update the tax year (called per year for per-year config).
@@ -493,7 +622,8 @@ class UnifiedTaxEngine:
             year: Tax year to use for calculations
         """
         self.tax_year = year
-        self._resolved_python_taxes_year = None  # Reset cache for new year
+        self._resolved_python_taxes_years = {}  # Reset cache for new year
+        self._resolved_ss_year = None
         logger.info(f"Updated tax year to {year}")
 
     def reset_ytd(self) -> None:
@@ -503,7 +633,8 @@ class UnifiedTaxEngine:
         self.ytd_medicare_wages = 0.0
         self.ytd_federal_withheld = 0.0
         self.ytd_state_withheld = 0.0
-    
+        self.fica_checks = []
+
     def get_ytd_summary(self) -> Dict[str, float]:
         """Get year-to-date summary.
         

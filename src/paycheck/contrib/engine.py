@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from typing import List, Optional, Dict, Any
 import logging
 
+from paycheck.money import cents
+
 logger = logging.getLogger(__name__)
 
 
@@ -81,10 +83,10 @@ class ContributionEngine:
                     f"pretax={pretax_pct:.1%}, roth={roth_pct:.1%}, "
                     f"aftertax={aftertax_pct:.1%}")
         
-        # Calculate desired contributions
-        desired_pretax = gross_pay * pretax_pct
-        desired_roth = gross_pay * roth_pct
-        desired_aftertax = gross_pay * aftertax_pct
+        # Calculate desired contributions; payroll deducts whole cents
+        desired_pretax = cents(gross_pay * pretax_pct)
+        desired_roth = cents(gross_pay * roth_pct)
+        desired_aftertax = cents(gross_pay * aftertax_pct)
         
         # 1. Process employee deferrals (pretax + Roth) with 402(g) cap
         actual_pretax, actual_roth = self._process_employee_deferrals(
@@ -100,7 +102,7 @@ class ContributionEngine:
         )
         
         # 4. ESPP (no IRS caps applied here)
-        actual_espp = gross_pay * espp_pct
+        actual_espp = cents(gross_pay * espp_pct)
         
         # 5. Update YTD tracking
         self._update_ytd(actual_pretax, actual_roth, actual_aftertax, employer_match)
@@ -156,8 +158,8 @@ class ContributionEngine:
             # Need to pro-rate to fit within cap
             if total_desired > 0:
                 ratio = remaining_402g / total_desired
-                actual_pretax = desired_pretax * ratio
-                actual_roth = desired_roth * ratio
+                actual_pretax = cents(desired_pretax * ratio)
+                actual_roth = cents(remaining_402g - actual_pretax)
                 logger.debug(f"Pro-rating deferrals by {ratio:.3f} to fit 402(g) cap")
             else:
                 actual_pretax = actual_roth = 0.0
@@ -181,7 +183,7 @@ class ContributionEngine:
                             employee_deferrals_this_period)
         
         total_match = self._compute_total_match(new_ytd_deferrals)
-        period_match = total_match - self.ytd_employer_match
+        period_match = cents(total_match - self.ytd_employer_match)
         
         logger.debug(f"Employer match: YTD deferrals=${new_ytd_deferrals:,.2f}, "
                     f"total match=${total_match:,.2f}, period match=${period_match:,.2f}")
@@ -249,7 +251,7 @@ class ContributionEngine:
             logger.debug("415(c) cap reached, no after-tax contributions allowed")
             return 0.0
         
-        actual_aftertax = min(desired_aftertax, remaining_415c)
+        actual_aftertax = cents(min(desired_aftertax, remaining_415c))
         
         if actual_aftertax < desired_aftertax:
             logger.debug(f"After-tax contribution limited by 415(c): "

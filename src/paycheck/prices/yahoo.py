@@ -4,10 +4,25 @@ import yfinance as yf
 from pathlib import Path
 from datetime import date, datetime, timedelta
 from typing import Optional, Tuple
+import math
 import pickle
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def _without_nan(year_data: dict) -> dict:
+    """Drop NaN prices. yfinance can return an all-NaN row for the current
+    day; a NaN must read as "no price" so lookups fall back to the prior close."""
+    clean = {}
+    for day, entry in year_data.items():
+        if isinstance(entry, dict):
+            entry = {k: v for k, v in entry.items() if not math.isnan(v)}
+            if entry:
+                clean[day] = entry
+        elif not math.isnan(entry):
+            clean[day] = entry
+    return clean
 
 
 class YahooPriceFetcher:
@@ -95,7 +110,7 @@ class YahooPriceFetcher:
         # Fetch data for the month
         ticker = yf.Ticker(self.symbol)
         try:
-            hist = ticker.history(start=start_date, end=end_date)
+            hist = ticker.history(start=start_date, end=end_date, auto_adjust=False)
         except Exception as e:
             logger.error(f"Failed to fetch data for {self.symbol} in {year}-{month:02d}: {e}")
             raise ValueError(f"No trading data for {self.symbol} in {year}-{month:02d}")
@@ -124,13 +139,21 @@ class YahooPriceFetcher:
         
         return last_date, last_price
     
+    def cache_file(self, year: int) -> Path:
+        """Disk cache for a year of prices.
+
+        The name marks the series: actual (unadjusted) prices. Caches from
+        before the switch held dividend-adjusted closes and are not reused.
+        """
+        return self.cache_dir / f"{self.symbol}_{year}_actual.pkl"
+
     def _load_year_cache(self, year: int) -> Optional[dict]:
         """Load year data from disk cache."""
-        cache_file = self.cache_dir / f"{self.symbol}_{year}.pkl"
+        cache_file = self.cache_file(year)
         if cache_file.exists():
             try:
                 with open(cache_file, 'rb') as f:
-                    return pickle.load(f)
+                    return _without_nan(pickle.load(f))
             except Exception as e:
                 logger.warning(f"Failed to load cache file {cache_file}: {e}")
                 # Remove corrupted cache file
@@ -139,7 +162,7 @@ class YahooPriceFetcher:
     
     def _save_year_cache(self, year: int, year_data: dict) -> None:
         """Save year data to disk cache."""
-        cache_file = self.cache_dir / f"{self.symbol}_{year}.pkl"
+        cache_file = self.cache_file(year)
         try:
             with open(cache_file, 'wb') as f:
                 pickle.dump(year_data, f)
@@ -150,13 +173,15 @@ class YahooPriceFetcher:
         """Fetch full year data from yfinance.
 
         Returns dict of {date: {field: price, ...}} storing all available price fields.
+        Prices are actual, not dividend-adjusted: employers value vests and ESPP
+        purchases at the real closing price.
         """
         ticker = yf.Ticker(self.symbol)
         start_date = date(year, 1, 1)
         end_date = date(year, 12, 31)
 
         try:
-            hist = ticker.history(start=start_date, end=end_date)
+            hist = ticker.history(start=start_date, end=end_date, auto_adjust=False)
         except Exception as e:
             logger.error(f"Failed to fetch year data for {self.symbol} in {year}: {e}")
             return None
@@ -181,6 +206,7 @@ class YahooPriceFetcher:
             trading_date = idx.date()
             year_data[trading_date] = {col: float(row[col]) for col in price_columns}
 
+        year_data = _without_nan(year_data)
         logger.info(f"Fetched {len(year_data)} trading days for {self.symbol} in {year}")
         return year_data
     

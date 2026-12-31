@@ -9,6 +9,9 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# share_calculation.rounding -> how a target value's fractional share count rounds
+SHARE_ROUNDING = {"up": math.ceil, "down": math.floor, "nearest": round}
+
 
 @dataclass
 class RSUVest:
@@ -33,6 +36,7 @@ class RSUVest:
     withheld_shares: Optional[float] = None
     net_shares: Optional[float] = None
     net_cash_value: Optional[float] = None
+    over_withheld_value: Optional[float] = None  # Excess from rounding up withheld shares
 
     # Metadata
     withholding_method: str = "shares"
@@ -62,11 +66,11 @@ class RSUEngine:
         Args:
             config: Application configuration object
             price_fetcher: Price fetcher for market data
-            tax_engine: Tax engine for withholding calculations (not used with simplified tax)
+            tax_engine: Tax engine for FICA, so vests share YTD wage-base tracking with paychecks
         """
         self.config = config
         self.price_fetcher = price_fetcher
-        self.tax_engine = tax_engine  # Keep for compatibility but use simplified tax
+        self.tax_engine = tax_engine
         self.vests = []
         self.processed_grants = []
         
@@ -213,12 +217,17 @@ class RSUEngine:
         # Calculate average price
         average_price = sum(prices) / len(prices)
         
-        # Calculate shares (rounded to nearest whole share)
-        calculated_shares = round(grant.target_value_usd / average_price)
-        
+        # Whole shares, rounded per the grant's rule
+        rounding = share_calc.get("rounding", "nearest")
+        if rounding not in SHARE_ROUNDING:
+            raise ValueError(f"share_calculation.rounding for {grant.grant_id} must be one of "
+                             f"{sorted(SHARE_ROUNDING)}, got {rounding!r}")
+        calculated_shares = SHARE_ROUNDING[rounding](grant.target_value_usd / average_price)
+
         logger.info(f"Target value calculation for {grant.grant_id}: "
-                   f"${grant.target_value_usd:,.0f} ÷ ${average_price:.2f} = "
-                   f"{calculated_shares:.0f} shares ({len(prices)} price points)")
+                   f"${grant.target_value_usd:,.0f} ÷ ${average_price:.3f} = "
+                   f"{grant.target_value_usd / average_price:.3f} -> {calculated_shares} shares "
+                   f"(rounded {rounding}, {len(prices)} price points)")
         
         return calculated_shares, average_price, calc_period_start, calc_period_end
     
@@ -506,6 +515,21 @@ class RSUEngine:
 
         return vests
     
+    def vest_fmv(self, vest_date: date) -> Optional[float]:
+        """FMV of a vest: prior trading day's close (strict 5-day lookback only).
+
+        Args:
+            vest_date: Date of vesting
+
+        Returns:
+            Price per share, or None if no price is available yet
+        """
+        return self.price_fetcher.get_price_on_or_before(vest_date - timedelta(days=1), max_lookback_days=5, price_field="Close")
+
+    def projection_fmv(self) -> Optional[float]:
+        """Price for valuing vests that have no price yet: the latest close."""
+        return self.price_fetcher.get_price_on_or_before(date.today(), price_field="Close")
+
     def process_vest(self, grant, vest_date: date, shares: float, percentage: float) -> RSUVest:
         """Process a single RSU vest event with simplified tax calculation.
 
@@ -520,11 +544,14 @@ class RSUEngine:
         """
         logger.debug(f"Processing vest: {grant.grant_id}, {shares:.4f} shares on {vest_date}")
 
-        # Get FMV at market open on vest date (strict 5-day lookback only)
-        fmv = self.price_fetcher.get_price_on_or_before(vest_date, max_lookback_days=5, price_field="Open")
+        fmv = self.vest_fmv(vest_date)
+        is_projected = fmv is None
+        if is_projected:
+            # No vest-date price yet: value it at the latest close
+            fmv = self.projection_fmv()
 
         if fmv is None:
-            # No price available — create projected vest with known fields only
+            # No market data at all — projected vest with known fields only
             vest = RSUVest(
                 grant_id=grant.grant_id,
                 vest_date=vest_date,
@@ -548,8 +575,7 @@ class RSUEngine:
         medicare = 0.0
 
         if grant.tax.apply_fica:
-            social_security = self._calculate_social_security(gross_amount)
-            medicare = self._calculate_medicare(gross_amount)
+            social_security, medicare = self.tax_engine.process_offcycle_fica(gross_amount, vest_date)
 
         # Calculate CA voluntary tax if applicable
         ca_voluntary_tax = 0.0
@@ -562,7 +588,7 @@ class RSUEngine:
                          social_security + medicare + ca_voluntary_tax)
 
         # Calculate share withholding based on method
-        withheld_shares, net_shares, net_cash_value = self._calculate_share_delivery(
+        withheld_shares, net_shares, net_cash_value, over_withheld_value = self._calculate_share_delivery(
             grant, shares, fmv, total_tax_paid
         )
 
@@ -582,118 +608,88 @@ class RSUEngine:
             withheld_shares=withheld_shares,
             net_shares=net_shares,
             net_cash_value=net_cash_value,
+            over_withheld_value=over_withheld_value,
             withholding_method=grant.withholding_method,
-            vest_percentage=percentage
+            vest_percentage=percentage,
+            is_projected=is_projected,
         )
 
         self.vests.append(vest)
 
-        logger.info(f"RSU vest processed: {grant.grant_id}, {shares:.4f} shares @ "
+        logger.info(f"RSU vest {'projected at latest close' if is_projected else 'processed'}: "
+                   f"{grant.grant_id}, {shares:.4f} shares @ "
                    f"${fmv:.2f}, tax=${total_tax_paid:,.2f}, "
                    f"net_shares={net_shares:.4f}")
 
         return vest
     
-    def _calculate_social_security(self, gross_amount: float) -> float:
-        """Calculate Social Security tax for RSU.
-        
-        Args:
-            gross_amount: Gross RSU amount
-            
-        Returns:
-            Social Security tax amount
-        """
-        try:
-            from python_taxes.federal import social_security
-            return float(social_security.withholding(
-                round_decimal(gross_amount), 
-                tax_year=self.config.taxes.tax_year
-            ))
-        except Exception as e:
-            logger.error(f"Error calculating Social Security: {e}")
-            # Fallback calculation
-            return gross_amount * 0.062
-    
-    def _calculate_medicare(self, gross_amount: float) -> float:
-        """Calculate Medicare tax for RSU.
-        
-        Args:
-            gross_amount: Gross RSU amount
-            
-        Returns:
-            Medicare tax amount
-        """
-        try:
-            from python_taxes.federal import medicare
-            return float(medicare.required_withholding(round_decimal(gross_amount)))
-        except Exception as e:
-            logger.error(f"Error calculating Medicare: {e}")
-            # Fallback calculation
-            return gross_amount * 0.0145
-    
-    def _calculate_share_delivery(self, grant, shares_vested: float, fmv: float, 
-                                total_tax: float) -> Tuple[float, float, float]:
+    def _calculate_share_delivery(self, grant, shares_vested: float, fmv: float,
+                                total_tax: float) -> Tuple[float, float, float, float]:
         """Calculate share withholding and delivery.
-        
+
         Args:
             grant: RSU grant configuration
             shares_vested: Number of shares vesting
             fmv: Fair market value per share
             total_tax: Total tax amount to be withheld
-            
+
         Returns:
-            Tuple of (withheld_shares, net_shares, net_cash_value)
+            Tuple of (withheld_shares, net_shares, net_cash_value, over_withheld_value)
         """
+        over_withheld_value = 0.0
+
         if grant.withholding_method == "shares":
             # Withhold shares to cover taxes
             if fmv > 0:
                 withheld_shares = math.ceil(total_tax / fmv)
                 # Ensure we don't withhold more shares than vested
                 withheld_shares = min(withheld_shares, shares_vested)
+                # Excess from rounding up — refunded in next paycheck
+                over_withheld_value = withheld_shares * fmv - total_tax
             else:
                 withheld_shares = shares_vested  # Withhold all if no value
-            
+
             net_shares = shares_vested - withheld_shares
             net_cash_value = net_shares * fmv
-            
+
         elif grant.withholding_method == "cash":
             # No shares withheld, employee pays cash
             withheld_shares = 0.0
             net_shares = shares_vested
             net_cash_value = (shares_vested * fmv) - total_tax
-            
+
         else:
             raise ValueError(f"Unknown withholding method: {grant.withholding_method}")
-        
-        return withheld_shares, net_shares, net_cash_value
+
+        return withheld_shares, net_shares, net_cash_value, over_withheld_value
     
-    def process_all_grants_for_year(self, year: int) -> List[RSUVest]:
-        """Process all RSU vests for a specific year.
-        
+    def scheduled_vests_for_year(self, year: int) -> List[Tuple[date, Any, float, float]]:
+        """List a year's vests across all grants, in vest-date order.
+
+        Callers run each through process_vest in this order, interleaved with
+        paychecks, so the tax engine's YTD FICA wages see events as they happen.
+
         Args:
-            year: Year to process vests for
-            
+            year: Year to list vests for
+
         Returns:
-            List of RSUVest objects for the year
+            List of (vest_date, grant, shares, percentage), sorted by vest_date
         """
-        year_vests = []
-        
         # Ensure grants are processed
         if not self.processed_grants:
             self.process_grants()
-        
+
+        scheduled = []
         for grant in self.config.rsu_grants:
             try:
-                vest_schedule = self.generate_vest_schedule(grant)
-                
-                for vest_date, shares, percentage in vest_schedule:
+                for vest_date, shares, percentage in self.generate_vest_schedule(grant):
                     if vest_date.year == year:
-                        vest = self.process_vest(grant, vest_date, shares, percentage)
-                        year_vests.append(vest)
+                        scheduled.append((vest_date, grant, shares, percentage))
             except Exception as e:
-                logger.error(f"Error processing vests for {grant.grant_id} in {year}: {e}")
-        
-        return year_vests
+                logger.error(f"Error scheduling vests for {grant.grant_id} in {year}: {e}")
+
+        scheduled.sort(key=lambda v: v[0])
+        return scheduled
     
     def get_grant_summaries(self) -> List[Dict[str, Any]]:
         """Get summaries for all processed grants.
@@ -729,9 +725,3 @@ class RSUEngine:
             summaries.append(summary)
 
         return summaries
-
-
-def round_decimal(value: float):
-    """Round to 2 decimal places for tax calculations."""
-    from decimal import Decimal, ROUND_HALF_UP
-    return Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)

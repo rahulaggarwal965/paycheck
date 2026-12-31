@@ -1,9 +1,13 @@
 """ESPP (Employee Stock Purchase Plan) accrual and purchase engine."""
 
 from dataclasses import dataclass
+from decimal import ROUND_CEILING, Decimal
 from datetime import date, timedelta
 from typing import List, Optional, Dict, Any
+import calendar
 import logging
+
+from paycheck.money import cents
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +30,37 @@ class ESPPPurchase:
     # Additional metadata
     lookback_months: int = 0
     fractional_shares_allowed: bool = False
-    is_pending: bool = False
+    is_pending: bool = False             # still ahead: priced at the latest close
     carryforward: Optional[float] = None
+    refund: float = 0.0                  # paid back on the next paycheck
+    carried_in: float = 0.0              # left over from the previous purchase
+
+    @property
+    def from_paychecks(self) -> float:
+        """Paycheck deductions since the previous purchase."""
+        return self.contributions - self.carried_in
+
+    @property
+    def cost(self) -> Optional[float]:
+        """What the shares cost."""
+        if self.shares_purchased is None or self.purchase_price is None:
+            return None
+        return self.shares_purchased * self.purchase_price
+
+    @property
+    def limit_value(self) -> Optional[float]:
+        """What the shares count against the annual limit: subscription price x shares."""
+        if self.shares_purchased is None or self.offering_price is None:
+            return None
+        return self.shares_purchased * self.offering_price
+
+
+def _last_weekday(year: int, month: int) -> date:
+    """Last Monday-Friday of a month: a future purchase date."""
+    day = date(year, month, calendar.monthrange(year, month)[1])
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
 
 
 class ESPPEngine:
@@ -46,7 +79,12 @@ class ESPPEngine:
         # Tracking
         self.ytd_contributions = 0.0
         self.cycle_contributions = 0.0
+        self.carried_in = 0.0  # what the last purchase left for the next one
+        self.pending_refunds: List[tuple] = []  # (withdrawal date, balance) not yet paid
+        self._withdrawn: set = set()
+        self._rejoined: set = set()
         self.ytd_purchase_amount = 0.0
+        self.ytd_purchase_fmv = 0.0  # shares bought this year x their subscription price
         self.purchases = []
         self.current_cycle_start = None
 
@@ -56,6 +94,11 @@ class ESPPEngine:
         # Track current offering/subscription state (for reset logic)
         self._offering_start_date = None
         self._offering_price = None
+
+        # Plan eligibility date (from first_year_adjustments); contributions
+        # cannot start before this even if the offering is already open.
+        # Set per-year by the pipeline.
+        self.eligibility_date = config.payroll.first_year_adjustments.espp_eligibility_date
 
         # Validation
         if self.config.enabled and not self.config.offering.first_offer_date:
@@ -69,10 +112,12 @@ class ESPPEngine:
                           period_date: date) -> float:
         """Accrue ESPP contribution for a pay period.
 
-        If there is still a purchase remaining in the current calendar year,
-        contributions are capped so that cycle_contributions + ytd_purchase_amount
-        never exceeds the annual limit.  Once the limit is reached, withholding
-        stops and the money stays in the paycheck.
+        With ``limit_mode: contribution_usd``, if there is still a purchase
+        remaining in the current calendar year, contributions are capped so that
+        cycle_contributions + ytd_purchase_amount never exceeds the annual
+        limit. Once the limit is reached, withholding stops and the money stays
+        in the paycheck. With ``fmv_usd``, payroll always withholds
+        the full election; the limit applies at purchase.
 
         After the last purchase month of the year, contributions accrue freely
         because they belong to the *next* year's purchase cycle.
@@ -89,13 +134,21 @@ class ESPPEngine:
         if not self.config.enabled:
             return 0.0
 
-        # Check if eligible (after eligibility date if specified)
-        if (self.config.offering.first_offer_date and
-            period_date < self.config.offering.first_offer_date):
+        # Check if eligible: contributions start at the later of the offering
+        # opening and the employee's own plan eligibility date.
+        gates = [
+            d for d in (self.config.offering.first_offer_date, self.eligibility_date)
+            if d is not None
+        ]
+        if gates and period_date < max(gates):
             logger.debug(f"Period {period_date} before ESPP eligibility")
             return 0.0
 
-        desired_contribution = gross_pay * espp_pct
+        if any(w.withdraw_date < period_date and (w.reenroll_date is None or period_date < w.reenroll_date)
+               for w in self.config.withdrawals):
+            return 0.0
+
+        desired_contribution = cents(gross_pay * espp_pct)
 
         if desired_contribution <= 0:
             return 0.0
@@ -109,7 +162,7 @@ class ESPPEngine:
         has_remaining_purchase = any(
             m >= period_date.month for m in self.config.purchase_months
         )
-        if has_remaining_purchase:
+        if has_remaining_purchase and self.config.limit_mode == "contribution_usd":
             remaining_limit = max(
                 0, self.annual_limit - self.ytd_purchase_amount - self.cycle_contributions
             )
@@ -128,41 +181,54 @@ class ESPPEngine:
 
         return actual_contribution
 
-    def process_purchase(self, purchase_month: int, purchase_year: int) -> Optional[ESPPPurchase]:
+    def process_purchase(self, purchase_month: int, purchase_year: int,
+                         project: bool = True) -> Optional[ESPPPurchase]:
         """Process ESPP purchase at end of offering period.
+
+        A purchase still ahead is priced at the latest close and marked
+        pending; with ``project=False`` it books the contributions only.
+
+        With ``limit_mode: fmv_usd``, a calendar year's purchases may
+        total at most ``annual_limit`` of stock valued at each purchase's
+        subscription price. If that limit cuts a purchase short, all the
+        contributions left are refunded on the next paycheck; otherwise the
+        remainder (less than one share) carries forward to the next purchase.
 
         Args:
             purchase_month: Month of purchase (1-12)
             purchase_year: Year of purchase
+            project: Price a future purchase at the latest close
 
         Returns:
             ESPPPurchase object if purchase occurred, None otherwise
         """
-        if not self.config.enabled or self.cycle_contributions <= 0:
+        if not self.config.enabled or purchase_month not in self.config.purchase_months:
             return None
 
-        if purchase_month not in self.config.purchase_months:
+        # A withdrawal before the purchase date takes the balance out first
+        self.withdraw_due(_last_weekday(purchase_year, purchase_month))
+        if self.cycle_contributions <= 0:
             return None
 
-        # Cap at annual purchase limit — contributions accrue freely (they may
-        # be for next year's purchase), so this is where the IRS limit is enforced.
-        usable_contributions = min(
-            self.cycle_contributions,
-            max(0, self.annual_limit - self.ytd_purchase_amount)
-        )
+        if self.config.limit_mode == "contribution_usd":
+            # Cap at annual purchase limit — contributions accrue freely (they may
+            # be for next year's purchase), so this is where the IRS limit is enforced.
+            usable_contributions = min(
+                self.cycle_contributions,
+                max(0, self.annual_limit - self.ytd_purchase_amount)
+            )
+        else:
+            usable_contributions = self.cycle_contributions
 
         if usable_contributions <= 0:
             logger.debug(f"ESPP annual purchase limit reached for {purchase_year}")
             return None
 
-        import calendar
-        today = date.today()
-
-        # Check if this is a future purchase (purchase month hasn't ended yet)
         last_day = calendar.monthrange(purchase_year, purchase_month)[1]
-        purchase_month_end = date(purchase_year, purchase_month, last_day)
-        if today < purchase_month_end:
-            # Future purchase — create pending record
+        is_future = date.today() < date(purchase_year, purchase_month, last_day)
+        projected_price = self.price_fetcher.get_price_on_or_before(date.today()) if is_future else None
+        if is_future and (not project or projected_price is None):
+            # Future purchase with no price to project at — book the contributions
             purchase = ESPPPurchase(
                 cycle_id=f"{purchase_year}-{purchase_month:02d}",
                 offering_start_date=self._offering_start_date or self.config.offering.first_offer_date or date(purchase_year, 1, 1),
@@ -170,11 +236,13 @@ class ESPPEngine:
                 lookback_months=self.config.offering.lookback_months,
                 fractional_shares_allowed=self.config.allow_fractional_shares,
                 is_pending=True,
+                carried_in=self.carried_in,
             )
 
             self.purchases.append(purchase)
             self.ytd_purchase_amount += usable_contributions
             self.cycle_contributions = max(0, self.cycle_contributions - usable_contributions)
+            self.carried_in = self.cycle_contributions
 
             logger.info(f"ESPP purchase pending: {purchase.cycle_id}, "
                        f"contributions=${usable_contributions:,.2f}")
@@ -182,9 +250,13 @@ class ESPPEngine:
 
         try:
             # Get purchase date and price
-            purchase_date, purchase_day_price = self._get_purchase_date_and_price(
-                purchase_year, purchase_month
-            )
+            if is_future:
+                purchase_date = _last_weekday(purchase_year, purchase_month)
+                purchase_day_price = projected_price
+            else:
+                purchase_date, purchase_day_price = self._get_purchase_date_and_price(
+                    purchase_year, purchase_month
+                )
 
             # Get offering start price
             offering_start_date, offering_price = self._get_offering_start_price(
@@ -199,6 +271,16 @@ class ESPPEngine:
             # Calculate shares purchased using usable contributions
             shares_purchased = self._calculate_shares_purchased(purchase_price, usable_contributions)
 
+            refund = 0.0
+            if self.config.limit_mode == "fmv_usd":
+                # Shares count against the limit at the subscription price
+                room = max(0.0, self.annual_limit - self.ytd_purchase_fmv)
+                allowed = self._calculate_shares_purchased(offering_price, room + 1e-6)
+                if allowed < shares_purchased:
+                    shares_purchased = allowed
+                    refund = usable_contributions - shares_purchased * purchase_price
+                self.ytd_purchase_fmv += shares_purchased * offering_price
+
             # Create purchase record
             purchase = ESPPPurchase(
                 cycle_id=f"{purchase_year}-{purchase_month:02d}",
@@ -211,19 +293,24 @@ class ESPPEngine:
                 discount_applied=min(offering_price, purchase_day_price) - purchase_price,
                 shares_purchased=shares_purchased,
                 lookback_months=self.config.offering.lookback_months,
-                fractional_shares_allowed=self.config.allow_fractional_shares
+                fractional_shares_allowed=self.config.allow_fractional_shares,
+                is_pending=is_future,
+                refund=refund,
+                carried_in=self.carried_in,
             )
 
             self.purchases.append(purchase)
-            self.ytd_purchase_amount += usable_contributions
+            self.ytd_purchase_amount += usable_contributions - refund
 
             # Whole-share remainder carries forward to the next purchase period
             actual_cost = shares_purchased * purchase_price
-            self.cycle_contributions = usable_contributions - actual_cost
+            self.cycle_contributions = usable_contributions - actual_cost - refund
             purchase.carryforward = self.cycle_contributions
+            self.carried_in = self.cycle_contributions
 
-            logger.info(f"ESPP purchase: {shares_purchased:.4f} shares @ "
-                       f"${purchase_price:.2f} on {purchase_date}")
+            logger.info(f"ESPP purchase{' (projected)' if is_future else ''}: "
+                        f"{shares_purchased:.4f} shares @ ${purchase_price:.2f} on {purchase_date}"
+                        + (f", refund ${refund:,.2f}" if refund else ""))
 
             # Check if the offering/subscription price should reset
             self._check_offering_reset(purchase_date)
@@ -233,6 +320,44 @@ class ESPPEngine:
         except Exception as e:
             logger.error(f"Error processing ESPP purchase for {purchase_year}-{purchase_month:02d}: {e}")
             return None
+
+    def withdraw_due(self, pay_date: date) -> None:
+        """Apply withdrawals and re-enrollments before a paycheck.
+
+        A withdrawal dated before ``pay_date`` empties the balance into
+        ``pending_refunds``; a re-enrollment on or before it joins the
+        offering starting that day.
+        """
+        for i, w in enumerate(self.config.withdrawals):
+            if i not in self._withdrawn and w.withdraw_date < pay_date:
+                self._withdrawn.add(i)
+                if self.cycle_contributions > 0:
+                    self.pending_refunds.append((w.withdraw_date, self.cycle_contributions))
+                    logger.info(f"ESPP withdrawal {w.withdraw_date}: ${self.cycle_contributions:,.2f} refunded")
+                self.cycle_contributions = 0.0
+                self.carried_in = 0.0
+            if (i in self._withdrawn and i not in self._rejoined
+                    and w.reenroll_date is not None and w.reenroll_date <= pay_date):
+                self._rejoined.add(i)
+                self._offering_start_date, self._offering_price = self._first_close_on_or_after(w.reenroll_date)
+                logger.info(f"ESPP re-enrolled: offering {self._offering_start_date} "
+                            f"at ${self._offering_price:.2f}")
+
+    def _first_close_on_or_after(self, day: date) -> tuple[date, float]:
+        """First trading day on or after ``day`` and its close; a day still
+        ahead is priced at the latest close."""
+        today = date.today()
+        for i in range(10):
+            check_date = day + timedelta(days=i)
+            if check_date > today:
+                if check_date.weekday() >= 5:
+                    continue
+                price = self.price_fetcher.get_price_on_or_before(today)
+            else:
+                price = self.price_fetcher.get_price(check_date)
+            if price is not None:
+                return check_date, price
+        raise ValueError(f"No price on or after {day}")
 
     def _get_purchase_date_and_price(self, year: int, month: int) -> tuple[date, float]:
         """Get purchase date and price based on purchase day rule.
@@ -303,26 +428,22 @@ class ESPPEngine:
     def _check_offering_reset(self, purchase_date: date) -> None:
         """Check if the subscription price should reset after a purchase.
 
-        If the closing price on the first trading day after a purchase is lower
-        than the current subscription price, the offering resets to the new
-        lower price.
+        If the closing price on the first trading day after a purchase is at or
+        below the current subscription price, the offering resets to that
+        price (plan section 4(c)). A day still ahead is priced at the latest
+        close.
         """
-        today = date.today()
-
-        for i in range(1, 10):
-            check_date = purchase_date + timedelta(days=i)
-            if check_date > today:
-                return  # Can't check future dates
-            price = self.price_fetcher.get_price(check_date)
-            if price is not None:
-                if price < self._offering_price:
-                    logger.info(
-                        f"ESPP offering reset: {check_date} price ${price:.2f} < "
-                        f"subscription price ${self._offering_price:.2f}"
-                    )
-                    self._offering_start_date = check_date
-                    self._offering_price = price
-                return
+        try:
+            check_date, price = self._first_close_on_or_after(purchase_date + timedelta(days=1))
+        except ValueError:
+            return
+        if price <= self._offering_price:
+            logger.info(
+                f"ESPP offering reset: {check_date} price ${price:.2f} <= "
+                f"subscription price ${self._offering_price:.2f}"
+            )
+            self._offering_start_date = check_date
+            self._offering_price = price
 
     def _calculate_purchase_price(self, offering_price: float,
                                 purchase_day_price: float) -> float:
@@ -338,8 +459,9 @@ class ESPPEngine:
         # Lookback: use lower of offering price or purchase day price
         base_price = min(offering_price, purchase_day_price)
 
-        # Apply discount
-        purchase_price = base_price * (1 - self.config.discount_pct)
+        # Apply discount; the plan rounds the price up to the cent (Form 3922 box 5)
+        discounted = Decimal(str(round(base_price * (1 - self.config.discount_pct), 6)))
+        purchase_price = float(discounted.quantize(Decimal("0.01"), rounding=ROUND_CEILING))
 
         logger.debug(f"Purchase price calculation: offering=${offering_price:.2f}, "
                     f"purchase_day=${purchase_day_price:.2f}, "
@@ -406,6 +528,7 @@ class ESPPEngine:
         """
         self.ytd_contributions = 0.0
         self.ytd_purchase_amount = 0.0
+        self.ytd_purchase_fmv = 0.0
 
     def get_ytd_summary(self) -> Dict[str, Any]:
         """Get year-to-date summary.

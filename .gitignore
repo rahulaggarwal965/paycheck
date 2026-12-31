@@ -9,6 +9,10 @@ wheels/
 # Virtual environments
 .venv
 
-# Output directories
+# Output directories (anchored to the repo root: an unanchored "outputs/"
+# also matches src/paycheck/outputs/, which is source code)
 .cache/
-outputs/
+/outputs/
+
+# Employer-specific settings (see conf/config.yaml)
+conf/employer/

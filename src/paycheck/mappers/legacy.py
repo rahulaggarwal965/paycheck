@@ -1,62 +1,191 @@
 """Legacy compatibility adapters for sign-on bonus and relocation handling."""
 
-from typing import List, Tuple, Optional
+from datetime import date
+from typing import Dict, List, Tuple, Optional
+
+from python_taxes.federal import medicare, social_security
 
 from paycheck.contrib.engine import ContributionResult
 from paycheck.taxes.withholding import TaxEvent, TaxResult, UnifiedTaxEngine
 from paycheck.contrib.engine import ContributionEngine
-from paycheck.config_models import AppConfig, FirstYearAdjustments
+from paycheck.config_models import AppConfig, FirstYearAdjustments, SupplementalPayment
 import logging
 
 logger = logging.getLogger(__name__)
 
+RELOCATION_BENEFITS = ("relocation_itemized", "relocation_tax_advantaged")
+
+
+def supplemental_rates(config: AppConfig, kind: str) -> Dict[str, float]:
+    """Flat withholding rates for supplemental pay.
+
+    Federal uses the supplemental rate; CA uses its bonus rate for bonuses
+    and awards, and its lower rate for other supplemental pay (relocation).
+    """
+    rates = config.taxes.supplemental
+    state_rate = rates.ca_bonus_withholding_rate if kind == "bonus" else rates.ca_other_withholding_rate
+    return {"federal_rate": rates.bonus_withholding_rate, "state_rate": state_rate}
+
+
+def gross_up(config: AppConfig, net: float, kind: str) -> float:
+    """Gross pay that leaves ``net`` after supplemental withholding, FICA and VPDI."""
+    rates = supplemental_rates(config, kind)
+    withheld = (rates["federal_rate"] + rates["state_rate"]
+                + float(social_security.STANDARD_TAX) + float(medicare.STANDARD_PERCENT)
+                + config.taxes.ca.voluntary_pct)
+    return round(net / (1.0 - withheld), 2)
+
+
+def supplemental_gross(config: AppConfig, payment: SupplementalPayment) -> float:
+    """Gross pay of a supplemental payment (grossed up when its amount is net)."""
+    return gross_up(config, payment.amount, payment.kind) if payment.gross_up else payment.amount
+
+
+def _supplemental_event(config: AppConfig, kind: str, gross: float, event_date: date,
+                        pre_tax: float = 0.0, event_kind: str = "bonus") -> TaxEvent:
+    """Tax event for pay withheld at flat supplemental rates."""
+    return TaxEvent(
+        kind=event_kind,
+        gross_amount=gross,
+        event_date=event_date,
+        pre_tax_deductions=pre_tax,
+        apply_fica=True,
+        supplemental_withholding=supplemental_rates(config, kind),
+    )
+
+
+def process_supplemental_payment(config: AppConfig, tax_engine: UnifiedTaxEngine,
+                                 payment: SupplementalPayment) -> TaxResult:
+    """Withhold a one-off payment at flat supplemental rates."""
+    gross = supplemental_gross(config, payment)
+    result = tax_engine.process_event(_supplemental_event(config, payment.kind, gross, payment.pay_date))
+    logger.info(f"Supplemental pay {payment.description} on {payment.pay_date}: gross=${gross:,.2f}, "
+                f"tax=${result.total_tax_paid:,.2f}, net=${result.net_cash:,.2f}")
+    return result
+
+
+def estimate_sign_on_net_cash(config: AppConfig, tax_engine: UnifiedTaxEngine,
+                              adjustments: FirstYearAdjustments) -> float:
+    """Cash a sign-on bonus yields after withholding.
+
+    Uses a scratch tax engine seeded from the live engine's YTD so the estimate
+    reflects wage-base state without mutating the real engine.
+
+    Args:
+        config: Application configuration object
+        tax_engine: The live tax engine, read for YTD seed values only
+        adjustments: Resolved first-year adjustments
+
+    Returns:
+        Net cash from the bonus
+    """
+    pretax_pct = adjustments.sign_on_pretax_401k_pct
+    # Before the optimizer runs this may still be "optimal"; a pre-tax deferral
+    # only shifts the tax base slightly, so treat it as zero for the estimate.
+    if not isinstance(pretax_pct, (int, float)):
+        pretax_pct = 0.0
+
+    probe = UnifiedTaxEngine(config)
+    probe.update_tax_year(tax_engine.tax_year)
+    probe.seed_ytd_from(tax_engine)
+
+    return probe.process_event(_supplemental_event(
+        config, "bonus", adjustments.sign_on_bonus, config.person.start_date,
+        pre_tax=adjustments.sign_on_bonus * float(pretax_pct), event_kind="sign_on",
+    )).net_cash
+
+
+def _cap_sign_on_pcts(config: AppConfig, tax_engine: UnifiedTaxEngine,
+                      adjustments: FirstYearAdjustments,
+                      min_take_home: float) -> Tuple[float, float]:
+    """Cap sign-on Roth/after-tax percentages to the cash the bonus yields.
+
+    Roth and after-tax contributions come out of net pay, so they cannot exceed
+    what is left after withholding. A bonus taxed at supplemental rates nets
+    barely half its gross, which makes a high configured percentage physically
+    impossible to withhold.
+
+    Uses a scratch tax engine so the live engine's YTD state is untouched.
+
+    Args:
+        config: Application configuration object
+        tax_engine: The live tax engine, read for YTD seed values only
+        adjustments: Resolved first-year adjustments
+        min_take_home: Floor the bonus payout must stay at or above
+
+    Returns:
+        Tuple of (roth_pct, aftertax_pct), scaled down if necessary
+    """
+    roth_pct = adjustments.sign_on_roth_401k_pct
+    aftertax_pct = adjustments.sign_on_aftertax_401k_pct
+    gross = adjustments.sign_on_bonus
+
+    requested = gross * (roth_pct + aftertax_pct)
+    if requested <= 0:
+        return roth_pct, aftertax_pct
+
+    net_cash = estimate_sign_on_net_cash(config, tax_engine, adjustments)
+    available = max(0.0, net_cash - min_take_home)
+    if requested <= available:
+        return roth_pct, aftertax_pct
+
+    scale = available / requested
+    logger.warning(
+        f"Sign-on 401(k) percentages reduced: "
+        f"{(roth_pct + aftertax_pct):.0%} of ${gross:,.0f} is ${requested:,.2f}, "
+        f"but the bonus only nets ${net_cash:,.2f} after withholding "
+        f"(floor ${min_take_home:,.2f}). "
+        f"Roth {roth_pct:.1%} -> {roth_pct * scale:.1%}, "
+        f"after-tax {aftertax_pct:.1%} -> {aftertax_pct * scale:.1%}."
+    )
+    return roth_pct * scale, aftertax_pct * scale
+
 
 def process_first_year_adjustments(config: AppConfig, tax_engine: UnifiedTaxEngine, contrib_engine: ContributionEngine,
-                                   adjustments_override: Optional[FirstYearAdjustments] = None) -> List[Tuple[str, Optional[ContributionResult], TaxResult]]:
+                                   adjustments_override: Optional[FirstYearAdjustments] = None,
+                                   min_take_home: float = 0.0) -> List[Tuple[str, Optional[ContributionResult], TaxResult]]:
     """Process sign-on bonus and relocation per legacy behavior.
 
     This function replicates the behavior of the original take-home-pay script
     for handling first-year adjustments:
     - Sign-on bonus: allows 401k contributions, no ESPP
     - Relocation taxed: taxed like wages, no 401k/ESPP contributions
-    - Relocation itemized/tax-advantaged: untaxed income (handled in output writers)
+    - Relocation itemized/tax-advantaged: net benefits grossed up at supplemental rates
 
     Args:
         config: Application configuration object
         tax_engine: Unified tax engine
         contrib_engine: Contribution engine
         adjustments_override: Optional override for first year adjustments (from per-year config)
+        min_take_home: Floor the sign-on payout must stay at or above
 
     Returns:
         List of tuples: (adjustment_type, contrib_result, tax_result)
     """
     results = []
     adjustments = adjustments_override if adjustments_override is not None else config.payroll.first_year_adjustments
-    
+
     # Process sign-on bonus
     if adjustments.sign_on_bonus > 0:
         logger.info(f"Processing sign-on bonus: ${adjustments.sign_on_bonus:,.2f}")
-        
+
+        roth_pct, aftertax_pct = _cap_sign_on_pcts(
+            config, tax_engine, adjustments, min_take_home
+        )
+
         # Sign-on bonus allows 401k contributions but no ESPP
         contrib_result = contrib_engine.process_period(
             gross_pay=adjustments.sign_on_bonus,
             pretax_pct=adjustments.sign_on_pretax_401k_pct,
-            roth_pct=adjustments.sign_on_roth_401k_pct,
-            aftertax_pct=adjustments.sign_on_aftertax_401k_pct,
+            roth_pct=roth_pct,
+            aftertax_pct=aftertax_pct,
             espp_pct=0.0  # No ESPP on sign-on bonus
         )
-        
-        # Create tax event for sign-on bonus
-        tax_event = TaxEvent(
-            kind="sign_on",
-            gross_amount=adjustments.sign_on_bonus,
-            event_date=config.person.start_date,
-            pre_tax_deductions=contrib_result.pretax_401k,
-            health_deductions=0.0,  # No health deductions on bonus
-            group_term_life=0.0,    # No group term life on bonus
-            extra_income=0.0,       # Sign-on bonus is the gross amount
-            apply_fica=True,
-            method="inherit"
+
+        # Bonus: withheld at flat supplemental rates
+        tax_event = _supplemental_event(
+            config, "bonus", adjustments.sign_on_bonus, config.person.start_date,
+            pre_tax=contrib_result.pretax_401k, event_kind="sign_on",
         )
         
         tax_result = tax_engine.process_event(tax_event)
@@ -71,17 +200,10 @@ def process_first_year_adjustments(config: AppConfig, tax_engine: UnifiedTaxEngi
     if adjustments.relocation_taxed > 0:
         logger.info(f"Processing taxed relocation: ${adjustments.relocation_taxed:,.2f}")
         
-        # Relocation taxed like wages but no 401k or ESPP contributions
-        tax_event = TaxEvent(
-            kind="relocation_taxed",
-            gross_amount=adjustments.relocation_taxed,
-            event_date=config.person.start_date,
-            pre_tax_deductions=0.0,  # No 401k contributions on relocation
-            health_deductions=0.0,   # No health deductions on relocation
-            group_term_life=0.0,     # No group term life on relocation
-            extra_income=0.0,        # Relocation is the gross amount
-            apply_fica=True,
-            method="inherit"
+        # Supplemental pay: flat rates, no 401k or ESPP contributions
+        tax_event = _supplemental_event(
+            config, "relocation", adjustments.relocation_taxed, config.person.start_date,
+            event_kind="relocation_taxed",
         )
         
         tax_result = tax_engine.process_event(tax_event)
@@ -91,8 +213,17 @@ def process_first_year_adjustments(config: AppConfig, tax_engine: UnifiedTaxEngi
                    f"tax=${tax_result.total_tax_paid:,.2f}, "
                    f"net=${tax_result.net_cash:,.2f}")
     
-    # Note: relocation_itemized and relocation_tax_advantaged are handled
-    # in the output writers as untaxed income lines
+    # Net relocation benefits: the employer grosses each up so the net survives withholding
+    for field in RELOCATION_BENEFITS:
+        net = getattr(adjustments, field)
+        if net > 0:
+            gross = gross_up(config, net, "relocation")
+            tax_result = tax_engine.process_event(_supplemental_event(
+                config, "relocation", gross, config.person.start_date, event_kind="relocation_taxed",
+            ))
+            results.append((field, None, tax_result))
+            logger.info(f"{field} ${net:,.2f} grossed up to ${gross:,.2f}, "
+                        f"tax=${tax_result.total_tax_paid:,.2f}, net=${tax_result.net_cash:,.2f}")
     
     for r in results:
         logger.info(f"Result: {r}")

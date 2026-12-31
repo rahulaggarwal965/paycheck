@@ -59,13 +59,14 @@ class PayPeriodCalendar:
                 period_start = date(year, month, 1)
                 period_end = date(year, month, 15)
                 pay_date = _adjust_for_weekend(date(year, month, 15))
-                
-                # Skip periods where start_date falls in the middle (but not on boundaries)
-                if period_start < self.start_date <= period_end:
-                    # Start date is in the middle of this period, skip it and add fractional to next period
-                    continue
-                
-                if pay_date >= self.start_date:
+
+                # Skip periods where start_date falls in the middle (but not on boundaries).
+                # The partial is rolled into the next period via the fractional
+                # multiplier. Only this half is skipped — the second half of the
+                # same month is still a real pay period.
+                skip_first_half = period_start < self.start_date <= period_end
+
+                if not skip_first_half and pay_date >= self.start_date:
                     # Check if this is the first paycheck and if start_date is in a previous period
                     fractional_multiplier = 1.0
                     if not first_paycheck_processed:
@@ -90,13 +91,11 @@ class PayPeriodCalendar:
                 last_day = calendar.monthrange(year, month)[1]
                 period_end = date(year, month, last_day)
                 pay_date = _adjust_for_weekend(period_end)
-                
-                # Skip periods where start_date falls in the middle (but not on boundaries)
-                if period_start < self.start_date <= period_end:
-                    # Start date is in the middle of this period, skip it and add fractional to next period
-                    continue
-                
-                if pay_date >= self.start_date:
+
+                # Same rule as above for the second half of the month.
+                skip_second_half = period_start < self.start_date <= period_end
+
+                if not skip_second_half and pay_date >= self.start_date:
                     # Check if this is the first paycheck and if start_date is in a previous period
                     fractional_multiplier = 1.0
                     if not first_paycheck_processed:

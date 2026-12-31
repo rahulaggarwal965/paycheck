@@ -1,5 +1,5 @@
 version = 1
-revision = 2
+revision = 5
 requires-python = ">=3.12"
 
 [[package]]
@@ -411,7 +411,7 @@ requires-dist = [
     { name = "polars", specifier = ">=0.20.0" },
     { name = "pydantic", specifier = ">=2.0.0" },
     { name = "python-dateutil", specifier = ">=2.8.0" },
-    { name = "python-taxes", specifier = ">=0.7.0" },
+    { name = "python-taxes", git = "https://github.com/rahulaggarwal965/python-taxes?branch=annual-tax" },
     { name = "tenforty", specifier = ">=0.1.0" },
     { name = "yfinance", specifier = ">=0.2.0" },
 ]
@@ -644,13 +644,9 @@ wheels = [
 [[package]]
 name = "python-taxes"
 version = "0.7.0"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/rahulaggarwal965/python-taxes?branch=annual-tax#689c2dec483f9a70a8022b374bd762a2e6d68854" }
 dependencies = [
     { name = "pydantic" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/f5/e6/4d04abdf2379970a9712b990ca5766edf8d603524c0265a07ba979878c34/python_taxes-0.7.0.tar.gz", hash = "sha256:9f4a5383466fd5159b36a938048fc6955e91e66ffe462d7646ac8f8e4aeeb285", size = 11470, upload-time = "2025-10-14T06:29:11.729Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/7e/a3/e8ae11efdb543ac4aacc415836f3c9a8680b5d285f405f4b727d4b150a57/python_taxes-0.7.0-py3-none-any.whl", hash = "sha256:5c083cf8b01557f65bbceb3abe96fbff97fa6210f368a6d71eac834ccb347c43", size = 14444, upload-time = "2025-10-14T06:29:10.378Z" },
 ]
 
 [[package]]

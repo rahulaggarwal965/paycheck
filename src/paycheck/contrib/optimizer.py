@@ -9,150 +9,12 @@ import logging
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
+from paycheck.money import cents
+
 logger = logging.getLogger(__name__)
 
 
-def compute_optimal_401k_schedule(
-    periods_data: List[Dict[str, Any]],
-    first_year_adjustments: Optional[List],
-    year_config: Any,
-    config: Any,
-    today: date,
-) -> Optional[Dict[str, Any]]:
-    """Compute optimal balanced 401k contribution schedules.
-
-    Spreads contributions evenly across modifiable periods (1% increments)
-    to maximize per-period take-home pay consistency.
-
-    Args:
-        periods_data: List of period result dicts from the pipeline.
-        first_year_adjustments: First-year adjustment results (sign-on, etc.).
-        year_config: Resolved YearConfig for this year.
-        config: Full AppConfig.
-        today: Current date (determines which periods are modifiable).
-
-    Returns:
-        Dict with optimal schedule and metadata, or None if nothing to optimize.
-    """
-    if not periods_data:
-        return None
-
-    # ── Step 1: Classify periods ──────────────────────────────────────
-    past_periods = [p for p in periods_data if p["pay_date"] <= today]
-    future_periods = [p for p in periods_data if p["pay_date"] > today]
-
-    if len(future_periods) < 2:
-        # Need at least 1 locked + 1 modifiable
-        logger.info("Not enough future periods to optimize")
-        return None
-
-    locked_period = future_periods[0]
-    modifiable_periods = future_periods[1:]
-    fixed_periods = past_periods + [locked_period]
-
-    logger.info(
-        f"Optimizer: {len(past_periods)} past, 1 locked "
-        f"({locked_period['pay_date']}), {len(modifiable_periods)} modifiable"
-    )
-
-    # ── Step 2: Compute fixed YTD ─────────────────────────────────────
-    fixed_ytd = _compute_fixed_ytd(fixed_periods, first_year_adjustments)
-
-    # ── Step 3: Compute annual targets from config intent ─────────────
-    fya_pretax = _get_first_year_pretax(first_year_adjustments)
-    targets = _compute_annual_targets(
-        periods_data, fya_pretax, year_config, config
-    )
-
-    # ── Step 4: Compute remaining to distribute ───────────────────────
-    remaining = _compute_remaining(targets, fixed_ytd, year_config, config)
-
-    # ── Step 5: Assign rates with 1% constraint ──────────────────────
-    mod_gross = [p["gross_pay"] for p in modifiable_periods]
-
-    pretax_rates, pretax_assigned = _assign_rates(remaining["pretax"], mod_gross)
-    roth_rates, roth_assigned = _assign_rates(remaining["roth"], mod_gross)
-    aftertax_rates, aftertax_assigned = _assign_rates(remaining["aftertax"], mod_gross)
-
-    # ── Step 6: Build full per-period lists ───────────────────────────
-    full_pretax = [p["pretax_401k_pct"] for p in fixed_periods] + pretax_rates
-    full_roth = [p["roth_401k_pct"] for p in fixed_periods] + roth_rates
-    full_aftertax = [p["aftertax_401k_pct"] for p in fixed_periods] + aftertax_rates
-
-    # Compute overshoot (assigned >= remaining due to front-loading)
-    # The contribution engine's cap enforcement handles the final period adjustment.
-    pretax_overshoot = pretax_assigned - remaining["pretax"]
-    roth_overshoot = roth_assigned - remaining["roth"]
-    aftertax_overshoot = aftertax_assigned - remaining["aftertax"]
-
-    metadata = {
-        "today": today.isoformat(),
-        "num_past": len(past_periods),
-        "locked_pay_date": locked_period["pay_date"].isoformat(),
-        "num_modifiable": len(modifiable_periods),
-        "first_modifiable_pay_date": modifiable_periods[0]["pay_date"].isoformat(),
-        "last_modifiable_pay_date": modifiable_periods[-1]["pay_date"].isoformat(),
-        "targets": targets,
-        "fixed_ytd": fixed_ytd,
-        "remaining": remaining,
-        "assigned": {
-            "pretax": pretax_assigned,
-            "roth": roth_assigned,
-            "aftertax": aftertax_assigned,
-        },
-        "overshoot": {
-            "pretax": pretax_overshoot,
-            "roth": roth_overshoot,
-            "aftertax": aftertax_overshoot,
-        },
-    }
-
-    logger.info(
-        f"Optimal schedule: pretax overshoot=${pretax_overshoot:,.2f}, "
-        f"roth overshoot=${roth_overshoot:,.2f}, aftertax overshoot=${aftertax_overshoot:,.2f}"
-    )
-
-    return {
-        "pretax_401k_pct": full_pretax,
-        "roth_401k_pct": full_roth,
-        "aftertax_401k_pct": full_aftertax,
-        "metadata": metadata,
-    }
-
-
-def _compute_fixed_ytd(
-    fixed_periods: List[Dict[str, Any]],
-    first_year_adjustments: Optional[List],
-) -> Dict[str, float]:
-    """Sum actual contributions from fixed (past + locked) periods."""
-    ytd = {
-        "pretax": sum(p["pretax_401k"] for p in fixed_periods),
-        "roth": sum(p["roth_401k"] for p in fixed_periods),
-        "aftertax": sum(p["aftertax_401k"] for p in fixed_periods),
-        "employer_match": sum(p["employer_match"] for p in fixed_periods),
-    }
-
-    # Include first-year adjustment contributions (sign-on 401k)
-    if first_year_adjustments:
-        for item in first_year_adjustments:
-            if len(item) >= 2 and item[1] is not None:
-                contrib_result = item[1]
-                ytd["pretax"] += contrib_result.pretax_401k
-                ytd["roth"] += contrib_result.roth_401k
-                ytd["aftertax"] += contrib_result.aftertax_401k
-                ytd["employer_match"] += contrib_result.employer_match
-
-    return ytd
-
-
-def _get_first_year_pretax(first_year_adjustments: Optional[List]) -> float:
-    """Get total pretax contribution from first-year adjustments."""
-    total = 0.0
-    if first_year_adjustments:
-        for item in first_year_adjustments:
-            if len(item) >= 2 and item[1] is not None:
-                total += item[1].pretax_401k
-    return total
+# ── Shared Helpers ─────────────────────────────────────────────────────────
 
 
 def _compute_annual_match(deferrals: float, config: Any) -> float:
@@ -175,125 +37,21 @@ def _compute_annual_match(deferrals: float, config: Any) -> float:
     return total_match
 
 
-def _compute_annual_targets(
-    periods_data: List[Dict[str, Any]],
-    fya_pretax: float,
-    year_config: Any,
-    config: Any,
-) -> Dict[str, float]:
-    """Compute annual contribution targets from config intent.
+def _resolve_desired_dollar(
+    desired_config, fallback_from_rates: float, limit: float
+) -> float:
+    """Resolve a desired_contributions field to a dollar target.
 
-    Uses desired (rate × gross) amounts, then caps to IRS limits.
+    Args:
+        desired_config: None, "limit", or a dollar amount.
+        fallback_from_rates: Derived target when desired_config is None.
+        limit: Applicable cap (402g, 415c space, or ESPP limit).
     """
-    cap_402g = year_config.limits.irs_402g_employee_deferral
-    cap_415c = year_config.limits.irs_415c_annual_additions
-    include_employer = year_config.limits.include_employer_in_415c
-
-    # Desired annual totals (what the config rates would produce without caps)
-    desired_pretax = fya_pretax + sum(
-        p["gross_pay"] * p["pretax_401k_pct"] for p in periods_data
-    )
-    desired_roth = sum(p["gross_pay"] * p["roth_401k_pct"] for p in periods_data)
-    desired_aftertax = sum(
-        p["gross_pay"] * p["aftertax_401k_pct"] for p in periods_data
-    )
-
-    # Cap pretax + roth to 402(g)
-    desired_deferral = desired_pretax + desired_roth
-    if desired_deferral > cap_402g:
-        ratio = cap_402g / desired_deferral
-        target_pretax = desired_pretax * ratio
-        target_roth = desired_roth * ratio
-    else:
-        target_pretax = desired_pretax
-        target_roth = desired_roth
-
-    # Project annual employer match based on target deferrals
-    projected_match = _compute_annual_match(target_pretax + target_roth, config)
-
-    # Cap aftertax to fill 415(c)
-    if include_employer:
-        available_415c = cap_415c - target_pretax - target_roth - projected_match
-    else:
-        available_415c = cap_415c - target_pretax - target_roth
-    target_aftertax = min(desired_aftertax, max(0, available_415c))
-
-    return {
-        "pretax": target_pretax,
-        "roth": target_roth,
-        "aftertax": target_aftertax,
-        "employer_match": projected_match,
-        "cap_402g": cap_402g,
-        "cap_415c": cap_415c,
-        "desired_pretax": desired_pretax,
-        "desired_roth": desired_roth,
-        "desired_aftertax": desired_aftertax,
-    }
-
-
-def _compute_remaining(
-    targets: Dict[str, float],
-    fixed_ytd: Dict[str, float],
-    year_config: Any,
-    config: Any,
-) -> Dict[str, float]:
-    """Compute remaining contributions to distribute over modifiable periods."""
-    cap_402g = year_config.limits.irs_402g_employee_deferral
-    cap_415c = year_config.limits.irs_415c_annual_additions
-    include_employer = year_config.limits.include_employer_in_415c
-
-    remaining_pretax = max(0.0, targets["pretax"] - fixed_ytd["pretax"])
-    remaining_roth = max(0.0, targets["roth"] - fixed_ytd["roth"])
-
-    # Re-check against remaining 402(g) space
-    remaining_402g = max(0.0, cap_402g - fixed_ytd["pretax"] - fixed_ytd["roth"])
-    if remaining_pretax + remaining_roth > remaining_402g:
-        total = remaining_pretax + remaining_roth
-        if total > 0:
-            ratio = remaining_402g / total
-            remaining_pretax *= ratio
-            remaining_roth *= ratio
-
-    # For aftertax: account for projected remaining employer match
-    # The match for fixed periods is already in fixed_ytd["employer_match"].
-    # We need to project the match that will be earned in modifiable periods.
-    total_deferrals = targets["pretax"] + targets["roth"]
-    total_match = _compute_annual_match(total_deferrals, config)
-    remaining_match = total_match - fixed_ytd["employer_match"]
-
-    if include_employer:
-        remaining_415c = max(
-            0.0,
-            cap_415c
-            - fixed_ytd["pretax"]
-            - fixed_ytd["roth"]
-            - fixed_ytd["aftertax"]
-            - fixed_ytd["employer_match"]
-            - remaining_pretax
-            - remaining_roth
-            - remaining_match,
-        )
-    else:
-        remaining_415c = max(
-            0.0,
-            cap_415c
-            - fixed_ytd["pretax"]
-            - fixed_ytd["roth"]
-            - fixed_ytd["aftertax"]
-            - remaining_pretax
-            - remaining_roth,
-        )
-
-    remaining_aftertax = min(
-        max(0.0, targets["aftertax"] - fixed_ytd["aftertax"]),
-        remaining_415c,
-    )
-
-    return {
-        "pretax": remaining_pretax,
-        "roth": remaining_roth,
-        "aftertax": remaining_aftertax,
-    }
+    if desired_config is None:
+        return fallback_from_rates
+    if desired_config == "limit":
+        return limit
+    return min(float(desired_config), limit)
 
 
 def _assign_rates(
@@ -343,8 +101,12 @@ def _assign_rates(
     # How much shortfall do we need to fill with high_pct periods?
     shortfall = remaining - total_at_base
 
+    # Guard against float rounding: if shortfall is negligible (< 1 cent),
+    # base_pct alone is sufficient — no high periods needed.
+    if shortfall < 0.01:
+        return [base_pct] * n, total_at_base
+
     # Greedily assign high_pct to periods at the START (front-load).
-    # Count how many high periods we need.
     rates = [base_pct] * n
     assigned_extra = 0.0
     high_count = 0
@@ -363,7 +125,6 @@ def _assign_rates(
         return rates, total_with_overshoot
 
     # ESPP mode: pick whichever of undershoot/overshoot is closer to target.
-    # Undershoot = one fewer high period than overshoot.
     if high_count > 0:
         undershoot_extra = assigned_extra - 0.01 * gross_list[high_count - 1]
         total_with_undershoot = total_at_base + undershoot_extra
@@ -371,7 +132,6 @@ def _assign_rates(
         undershoot_gap = remaining - total_with_undershoot
 
         if undershoot_gap <= overshoot_gap:
-            # Undershoot is closer — drop the last high period back to base
             rates_under = [base_pct] * n
             for i in range(high_count - 1):
                 rates_under[i] = high_pct
@@ -380,7 +140,114 @@ def _assign_rates(
     return rates, total_with_overshoot
 
 
-# ── ESPP Optimizer ────────────────────────────────────────────────────────
+def _hold_rate_where_cap_binds(
+    rates: List[float],
+    slot_gross: List[float],
+    opt_idx: set,
+    target: float,
+    already: float = 0.0,
+) -> None:
+    """Keep the previous rate on optimizer slots that reach the cap either way.
+
+    Payroll stops contributing once the cap is hit, so from the paycheck that
+    reaches it onward a lower rate changes no dollars. It only adds an
+    election change, plus another to undo it next year. Call this only when
+    ``target`` is the cap payroll actually enforces.
+
+    Mutates ``rates`` in place.
+    """
+    contributed = already
+    for i, rate in enumerate(rates):
+        room = target - contributed
+        if (
+            i in opt_idx and i > 0 and rates[i - 1] > rate
+            and rate * slot_gross[i] >= room - 0.005
+        ):
+            rate = rates[i] = rates[i - 1]
+        contributed += rate * slot_gross[i]
+
+
+def _floor_to_pct_increment(amount: float, gross: float) -> float:
+    """Convert a dollar amount to a rate, rounded DOWN to a 1% increment.
+
+    Rounding down guarantees the resulting contribution never exceeds the
+    dollar amount it was derived from, so a take-home floor can't be breached
+    by the rate quantisation itself.
+    """
+    if gross <= 0 or amount <= 0:
+        return 0.0
+    return max(0.0, min(1.0, math.floor(amount / gross * 100) / 100.0))
+
+
+def _apply_take_home_floor(
+    roth_rates: List[float],
+    aftertax_rates: List[float],
+    rate_caps: List[float],
+    roth_opt_idx: set,
+    aftertax_opt_idx: set,
+) -> None:
+    """Trim optimizer-assigned rates so each slot's combined rate fits its cap.
+
+    ``rate_caps[i]`` is the largest fraction of gross that Roth + after-tax can
+    take from slot ``i`` while leaving take-home at or above the floor.
+
+    After-tax is trimmed first: it is the least tax-advantaged of the two and
+    Roth capacity is bounded by the scarcer 402(g) cap. Only slots the optimizer
+    chose are modified — explicitly configured rates are left alone.
+
+    Mutates ``roth_rates`` and ``aftertax_rates`` in place.
+    """
+    for i, cap in enumerate(rate_caps):
+        if roth_rates[i] + aftertax_rates[i] <= cap:
+            continue
+
+        if i in aftertax_opt_idx:
+            aftertax_rates[i] = _floor_to_pct_increment(
+                max(0.0, cap - roth_rates[i]), 1.0
+            )
+
+        if roth_rates[i] + aftertax_rates[i] > cap and i in roth_opt_idx:
+            roth_rates[i] = _floor_to_pct_increment(
+                max(0.0, cap - aftertax_rates[i]), 1.0
+            )
+
+
+def _redistribute_shortfall(
+    rates: List[float],
+    other_rates: List[float],
+    slot_gross: List[float],
+    rate_caps: List[float],
+    target: float,
+    opt_idx: set,
+) -> None:
+    """Push a target the floor could not fund into slots that still have room.
+
+    Trimming one slot to protect its take-home shouldn't cost the whole annual
+    target when later paychecks can absorb the difference. Adds 1% at a time to
+    the eligible slot with the *lowest* current rate, which keeps the schedule
+    close to uniform — topping up whichever slot yields the most dollars instead
+    would dump everything on the largest paycheck and starve the rest.
+
+    Mutates ``rates`` in place.
+    """
+    assigned = sum(rates[i] * slot_gross[i] for i in range(len(rates)))
+
+    while assigned < target - 0.01:
+        best, best_key = None, None
+        for i in opt_idx:
+            if rates[i] + other_rates[i] + 0.01 > rate_caps[i] + 1e-9:
+                continue
+            # Lowest rate first; break ties toward the bigger slot so the
+            # remaining gap closes faster.
+            key = (rates[i], -slot_gross[i])
+            if best_key is None or key < best_key:
+                best, best_key = i, key
+
+        if best is None:
+            return
+
+        rates[best] += 0.01
+        assigned += 0.01 * slot_gross[best]
 
 
 def _get_cycle_for_period(
@@ -399,229 +266,556 @@ def _get_cycle_for_period(
     return (pay_date.year + 1, purchase_months[0])
 
 
-def compute_optimal_espp_schedule(
-    periods_data: List[Dict[str, Any]],
-    year_config: Any,
-    config: Any,
-    today: date,
-    espp_purchases: Optional[List] = None,
-) -> Optional[Dict[str, Any]]:
-    """Compute optimal ESPP contribution schedule per purchase cycle.
+def _compute_gross_per_period(
+    salary_per_period: List[float], pay_frequency: str
+) -> List[float]:
+    """Compute gross pay per period from salary list and frequency, in whole cents as paid."""
+    divisor = {"semimonthly": 24, "biweekly": 26, "monthly": 12}[pay_frequency]
+    return [cents(s / divisor) for s in salary_per_period]
 
-    Within each cycle, rates can only decrease once (front-loads high rate,
-    then steps down to base rate). Rates are in 1% increments, minimum 1%.
 
-    Key ESPP mechanics:
-    - Annual limit ($21,250) applies only to in-year purchase cycles (cycles
-      whose purchase date falls in the current year).
-    - Cross-year cycles (e.g., Sep–Dec 2026 for a Feb 2027 purchase) accrue
-      freely — no annual limit cap during accrual. The next year's limit
-      applies at purchase time.
-    - Overshoot within an in-year cycle causes the ESPP engine to cap later
-      periods' contributions (inconsistent take-home), so we minimize the gap.
-    - Whole-share remainder (carryforward) carries across cycles/years, but
-      the annual limit does NOT carry forward.
-
-    Args:
-        periods_data: List of period result dicts from the pipeline.
-        year_config: Resolved YearConfig for this year.
-        config: Full AppConfig.
-        today: Current date (determines which periods are modifiable).
+def _parse_schedule_field(val, num_periods: int) -> List[Optional[float]]:
+    """Parse a schedule field into per-period values.
 
     Returns:
-        Dict with optimal ESPP schedule and metadata, or None if nothing to optimize.
+        List of length num_periods. None = optimal, float = fixed.
+    """
+    if val == "optimal":
+        return [None] * num_periods
+    if isinstance(val, (int, float)):
+        return [float(val)] * num_periods
+    # List — may contain interleaved "optimal" markers
+    result: List[Optional[float]] = []
+    for item in val:
+        result.append(None if item == "optimal" else float(item))
+    # Extend to num_periods: repeat last value (None stays None)
+    if len(result) < num_periods:
+        last = result[-1] if result else 0.0
+        result += [last] * (num_periods - len(result))
+    return result[:num_periods]
+
+
+# ── ESPP Optimizer (Purchase-Year Grouping) ────────────────────────────────
+
+
+def _assign_espp_rates(
+    slots: List[Tuple[float, Optional[float], Any]],
+    target: float,
+    prev_rate: Optional[float],
+    max_pct: float,
+    hold_at_cap: bool,
+) -> List[float]:
+    """Resolve one purchase year's ESPP rates paycheck by paycheck.
+
+    ``slots`` are ``(gross, fixed rate or None, purchase period)`` in pay-date
+    order; ``prev_rate`` is the rate on the paycheck just before them. Each
+    optimal slot takes the first rate of a fresh front-loaded plan for the
+    slots left, but keeps the previous rate instead of lowering when:
+
+    - the plan allows one decrease per purchase period and this period has
+      already used it;
+    - the plan would lower again later in this period, so lowering now would
+      use up the one decrease early;
+    - with ``hold_at_cap`` (the target is the plan limit, past which the
+      plan stops withholding or refunds the excess on the next paycheck),
+      this paycheck reaches the limit at either rate, so lowering changes
+      nothing.
+
+    Keeping a higher rate only adds dollars, so the target is still met; the
+    re-plan on later slots absorbs the extra.
+
+    Returns:
+        Rates for every slot, fixed ones unchanged.
+    """
+    open_slots = [i for i, (_, rate, _) in enumerate(slots) if rate is None]
+    fixed_ahead = sum(g * r for g, r, _ in slots if r is not None)
+    contributed = 0.0
+    lowered: set = set()
+    rates: List[float] = []
+    prev = prev_rate
+
+    for i, (gross, fixed, period) in enumerate(slots):
+        room = target - contributed
+        if fixed is not None:
+            rate = fixed
+            fixed_ahead -= gross * fixed
+        else:
+            ahead = [j for j in open_slots if j >= i]
+            plan, _ = _assign_rates(
+                max(0.0, room - fixed_ahead), [slots[j][0] for j in ahead],
+                min_pct=0.01, max_pct=max_pct, prefer_overshoot=True,
+            )
+            rate = plan[0]
+            if prev is not None and rate < prev:
+                lowers_again = any(
+                    later < rate
+                    for j, later in zip(ahead[1:], plan[1:])
+                    if slots[j][2] == period
+                )
+                no_effect = hold_at_cap and rate * gross >= room - 0.005
+                if period in lowered or lowers_again or no_effect:
+                    rate = prev
+
+        if prev is not None and rate < prev:
+            lowered.add(period)
+        contributed += gross * rate
+        rates.append(rate)
+        prev = rate
+
+    return rates
+
+
+def _espp_spending_limit(config: Any, year_config: Any) -> float:
+    """Most a year's ESPP contributions can spend under the plan's limit.
+
+    With ``limit_mode: fmv_usd`` the limit is stock valued at the subscription
+    price, and shares cost at most (1 - discount) of that, so $25,000 caps
+    spending at $21,250 whatever the stock does.
+    """
+    limit = year_config.espp_annual_limit_usd
+    if config.payroll.espp.limit_mode == "fmv_usd":
+        return limit * (1 - config.payroll.espp.discount_pct)
+    return limit
+
+
+def resolve_espp_optimal(
+    config: Any,
+    year_configs: Dict[int, Any],
+    salary_per_period: Dict[int, List[float]],
+    pay_dates: Dict[int, List[date]],
+) -> Dict[int, List[float]]:
+    """Resolve ESPP 'optimal' rates across all years jointly.
+
+    Groups periods by purchase year so cross-year and in-year periods
+    sharing the same purchases get one spending cap.
+
+    Args:
+        config: Full AppConfig.
+        year_configs: Pre-resolved YearConfig per year.
+        salary_per_period: Per-year salary lists.
+        pay_dates: Per-year pay date lists.
+
+    Returns:
+        Dict mapping calendar_year -> resolved espp_pct list.
+        Only includes years that had "optimal" markers.
     """
     espp_config = config.payroll.espp
-    if not periods_data or not espp_config.enabled:
-        return None
+    if not espp_config.enabled:
+        return {}
 
     purchase_months = sorted(espp_config.purchase_months)
     max_pct = espp_config.max_contribution_pct
-    annual_limit = year_config.espp_annual_limit_usd
-    # Determine which year we're processing
-    process_year = periods_data[0]["pay_date"].year
+    pay_frequency = config.calendar.pay_frequency
+    periods_per_year = {"semimonthly": 24, "biweekly": 26, "monthly": 12}[pay_frequency]
 
-    # ── Step 1: Classify periods ──────────────────────────────────────
-    past_periods = [p for p in periods_data if p["pay_date"] <= today]
-    future_periods = [p for p in periods_data if p["pay_date"] > today]
+    # Step 1: Parse schedules and build flat period list, in pay-date order
+    # Each entry: (calendar_year, period_index, gross, rate_or_None,
+    #              (purchase_year, purchase_month))
+    all_periods: List[Tuple[int, int, float, Optional[float], Tuple[int, int]]] = []
+    # Track which calendar years have any optimal markers
+    years_with_optimal: set = set()
+    # Store parsed schedules for building results
+    parsed_schedules: Dict[int, List[Optional[float]]] = {}
 
-    if len(future_periods) < 2:
-        logger.info("ESPP optimizer: not enough future periods")
-        return None
+    for cy in sorted(config.calendar.years):
+        yc = year_configs[cy]
+        gross_list = _compute_gross_per_period(salary_per_period[cy], pay_frequency)
+        parsed = _parse_schedule_field(yc.contribution_schedule.espp_pct, len(gross_list))
+        parsed_schedules[cy] = parsed
 
-    locked_period = future_periods[0]
-    modifiable_periods = future_periods[1:]
-    fixed_periods = past_periods + [locked_period]
+        has_optimal = any(v is None for v in parsed)
+        if has_optimal:
+            years_with_optimal.add(cy)
 
-    # ── Step 2: Group ALL periods by cycle ────────────────────────────
-    cycle_periods: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
-    for p in periods_data:
-        cycle_key = _get_cycle_for_period(p["pay_date"], purchase_months)
-        cycle_periods.setdefault(cycle_key, [])
-        cycle_periods[cycle_key].append(p)
+        for i, (gross, rate) in enumerate(zip(gross_list, parsed)):
+            cycle = _get_cycle_for_period(pay_dates[cy][i], purchase_months)
+            all_periods.append((cy, i, gross, rate, cycle))
 
-    # ── Step 3: Separate in-year vs cross-year cycles ─────────────────
-    # In-year cycles: purchase happens in process_year → subject to annual limit
-    # Cross-year cycles: purchase in a future year → accrue freely
-    in_year_keys = sorted(k for k in cycle_periods if k[0] == process_year)
-    cross_year_keys = sorted(k for k in cycle_periods if k[0] != process_year)
+    if not years_with_optimal:
+        return {}
 
-    # ── Step 4: Compute targets per cycle ──────────────────────────────
-    # Build purchase lookup: cycle_key → ESPPPurchase
-    purchase_by_cycle: Dict[Tuple[int, int], Any] = {}
-    if espp_purchases:
-        for p in espp_purchases:
-            # cycle_id is "YYYY-MM"
-            parts = p.cycle_id.split("-")
-            key = (int(parts[0]), int(parts[1]))
-            purchase_by_cycle[key] = p
+    # Step 2: Group by purchase year. Each group is a contiguous run of
+    # paychecks, so sorted purchase years walk them in pay-date order.
+    by_purchase_year: Dict[int, List[Tuple[int, int, float, Optional[float], Tuple[int, int]]]] = {}
+    for entry in all_periods:
+        by_purchase_year.setdefault(entry[4][0], []).append(entry)
 
-    # For in-year cycles, compute effective annual limit after prior purchases
-    # and whole-share carryforward. The ESPP engine enforces:
-    #   remaining_limit = annual_limit - ytd_purchase_amount - cycle_contributions
-    # where cycle_contributions includes carryforward from previous purchase.
-    # So max new contributions for a cycle = annual_limit - ytd_purchase_before - carryforward
-    in_year_cycle_desired: Dict[Tuple[int, int], float] = {}
-    in_year_cycle_effective_limit: Dict[Tuple[int, int], float] = {}
-    ytd_purchase_amount = 0.0
-    desired_in_year = 0.0
+    # Step 3: Resolve each purchase year
+    # Track resolved rates: (cy, idx) -> rate
+    resolved: Dict[Tuple[int, int], float] = {}
+    last_resolved_spending = 0.0
+    last_hold_at_cap = True
+    # Rate on the paycheck before the current group: lowering from it counts
+    # against the first purchase period's one allowed decrease.
+    prev_rate: Optional[float] = None
 
-    for k in in_year_keys:
-        desired = sum(p["gross_pay"] * p["espp_pct"] for p in cycle_periods[k])
-        in_year_cycle_desired[k] = desired
-        desired_in_year += desired
+    for py in sorted(by_purchase_year.keys()):
+        periods = by_purchase_year[py]
+        has_any_optimal = any(rate is None for _, _, _, rate, _ in periods)
 
-        # Get carryforward into this cycle from the previous purchase
-        prev_carryforward = 0.0
-        # Find the purchase just before this cycle (could be from prior in-year
-        # cycle, or from the last cycle of previous year)
-        all_sorted_keys = sorted(purchase_by_cycle.keys())
-        for pk in all_sorted_keys:
-            if pk < k and purchase_by_cycle[pk].carryforward is not None:
-                prev_carryforward = purchase_by_cycle[pk].carryforward
-
-        effective_limit = max(0.0, annual_limit - ytd_purchase_amount - prev_carryforward)
-        in_year_cycle_effective_limit[k] = effective_limit
-
-        logger.info(
-            f"ESPP cycle {k[0]}-{k[1]:02d}: desired=${desired:,.2f}, "
-            f"ytd_purchase=${ytd_purchase_amount:,.2f}, "
-            f"carryforward=${prev_carryforward:,.2f}, "
-            f"effective_limit=${effective_limit:,.2f}"
-        )
-
-        # After this cycle's purchase, update ytd_purchase_amount
-        if k in purchase_by_cycle:
-            ytd_purchase_amount += purchase_by_cycle[k].contributions
-
-    target_in_year = min(desired_in_year, annual_limit)
-
-    # Cross-year: desired from config rates, no annual limit cap from this year
-    cross_year_cycle_desired: Dict[Tuple[int, int], float] = {}
-    desired_cross_year = 0.0
-    for k in cross_year_keys:
-        d = sum(p["gross_pay"] * p["espp_pct"] for p in cycle_periods[k])
-        cross_year_cycle_desired[k] = d
-        desired_cross_year += d
-
-    # ── Step 5: For each cycle, compute fixed and assign modifiable ───
-    period_rates: Dict[int, float] = {}  # period index → rate
-    cycle_metadata: List[Dict[str, Any]] = []
-
-    for cycle_key in sorted(cycle_periods.keys()):
-        periods = cycle_periods[cycle_key]
-        is_in_year = cycle_key[0] == process_year
-
-        if is_in_year:
-            # Cap to effective annual limit for this cycle (accounts for
-            # prior purchases' ytd_purchase_amount and carryforward)
-            target = min(
-                in_year_cycle_desired[cycle_key],
-                in_year_cycle_effective_limit[cycle_key],
-            )
-        else:
-            # Cross-year: use full desired (no annual limit from this year)
-            target = cross_year_cycle_desired[cycle_key]
-
-        # Split into fixed vs modifiable within this cycle
-        cycle_fixed = [p for p in periods if p in fixed_periods]
-        cycle_modifiable = [p for p in periods if p in modifiable_periods]
-
-        fixed_contrib = sum(p["espp_contrib"] for p in cycle_fixed)
-
-        # For fixed periods, keep their original pct
-        for p in cycle_fixed:
-            idx = periods_data.index(p)
-            period_rates[idx] = p["espp_pct"]
-
-        if not cycle_modifiable:
-            cycle_metadata.append({
-                "cycle": f"{cycle_key[0]}-{cycle_key[1]:02d}",
-                "is_cross_year": not is_in_year,
-                "num_fixed": len(cycle_fixed),
-                "num_modifiable": 0,
-                "target": target,
-                "fixed_contrib": fixed_contrib,
-                "remaining": 0.0,
-                "assigned": 0.0,
-                "gap": 0.0,
-            })
+        if not has_any_optimal:
+            # All fixed — nothing to resolve, but track spending for proxy
+            if py in year_configs:
+                total_spending = sum(gross * rate for _, _, gross, rate, _ in periods)
+                last_resolved_spending = min(
+                    total_spending, _espp_spending_limit(config, year_configs[py])
+                )
+            prev_rate = periods[-1][3]
             continue
 
-        remaining = max(0.0, target - fixed_contrib)
-        mod_gross = [p["gross_pay"] for p in cycle_modifiable]
+        if py in year_configs:
+            # Purchase year is in config — use its spending cap
+            py_yc = year_configs[py]
+            dc_espp = py_yc.desired_contributions.espp
+            annual_limit = _espp_spending_limit(config, py_yc)
 
-        # Overshoot mode: ensure optimal contributions >= original config's
-        # contributions. The ESPP engine's annual limit cap enforcement will
-        # adjust the final period if we slightly exceed the limit.
-        rates, assigned = _assign_rates(
-            remaining, mod_gross, min_pct=0.01, max_pct=max_pct,
-            prefer_overshoot=True,
+            # Validate: optimal requires desired_contributions.espp
+            if dc_espp is None:
+                # Find which calendar year has the optimal marker for error message
+                opt_years = set(cy for cy, _, _, rate, _ in periods if rate is None)
+                raise ValueError(
+                    f"ESPP schedule in year(s) {opt_years} uses 'optimal' for periods "
+                    f"feeding purchase year {py}, but desired_contributions.espp is not "
+                    f"set for year {py}. Set it to a dollar amount or 'limit'."
+                )
+
+            if dc_espp == "limit":
+                spending_cap = annual_limit
+            else:
+                spending_cap = min(float(dc_espp), annual_limit)
+
+            # Dollars past the plan limit buy nothing: the plan stops withholding
+            # or refunds them on the next paycheck. Not so for a smaller target.
+            hold_at_cap = spending_cap >= annual_limit - 0.01
+            slots: List[Tuple[float, Optional[float], Any]] = [
+                (gross, rate, cycle) for _, _, gross, rate, cycle in periods
+            ]
+            rates = _assign_espp_rates(slots, spending_cap, prev_rate, max_pct, hold_at_cap)
+
+            fixed_total = sum(g * r for g, r, _ in slots if r is not None)
+            assigned = sum(g * r for (g, fixed, _), r in zip(slots, rates) if fixed is None)
+            last_resolved_spending = min(fixed_total + assigned, annual_limit)
+            last_hold_at_cap = hold_at_cap
+
+            logger.info(
+                f"ESPP purchase year {py}: cap=${spending_cap:,.2f}, "
+                f"fixed=${fixed_total:,.2f}, "
+                f"remaining=${max(0.0, spending_cap - fixed_total):,.2f}, "
+                f"assigned=${assigned:,.2f}"
+            )
+
+        else:
+            # Purchase year beyond config — use annual proxy from latest resolved PY
+            proxy_amount = last_resolved_spending if last_resolved_spending > 0 else 0.0
+
+            opt_gross = [gross for _, _, gross, rate, _ in periods if rate is None]
+            if proxy_amount <= 0:
+                # Set to minimum
+                rates = [0.01 if rate is None else rate for _, _, _, rate, _ in periods]
+            else:
+                # Spread the proxy over a full year of optimal paychecks at
+                # their average gross; only the real ones are kept.
+                avg_gross = sum(opt_gross) / len(opt_gross)
+                padding = max(0, periods_per_year - len(opt_gross))
+                slots = [
+                    (avg_gross if rate is None else gross, rate, cycle)
+                    for _, _, gross, rate, cycle in periods
+                ]
+                slots += [(avg_gross, None, None)] * padding
+                fixed_total = sum(g * r for g, r, _ in slots if r is not None)
+                rates = _assign_espp_rates(
+                    slots, proxy_amount + fixed_total, prev_rate, max_pct, last_hold_at_cap,
+                )[:len(periods)]
+
+            logger.info(
+                f"ESPP purchase year {py} (proxy): amount=${proxy_amount:,.2f}, "
+                f"periods={len(opt_gross)}"
+            )
+
+        for (cy, idx, _, rate, _), new_rate in zip(periods, rates):
+            if rate is None:
+                resolved[(cy, idx)] = new_rate
+        prev_rate = rates[len(periods) - 1]
+
+    # Step 4: Build per-calendar-year rate lists
+    result: Dict[int, List[float]] = {}
+    for cy in sorted(years_with_optimal):
+        parsed = parsed_schedules[cy]
+        rates = []
+        for i, rate in enumerate(parsed):
+            if rate is not None:
+                rates.append(rate)
+            else:
+                rates.append(resolved.get((cy, i), 0.01))
+        result[cy] = rates
+
+    return result
+
+
+# ── 401k Optimizer (Per-Year) ──────────────────────────────────────────────
+
+
+def resolve_401k_optimal(
+    year_config: Any,
+    config: Any,
+    year: int,
+    salary_per_period: List[float],
+    pay_frequency: str,
+    net_cash_fn: Optional[Any] = None,
+    min_take_home: float = 0.0,
+    sign_on_gross: float = 0.0,
+    sign_on_pcts: Optional[Dict[str, Any]] = None,
+    sign_on_net_cash: Optional[float] = None,
+) -> Any:
+    """Resolve "optimal" markers in 401k contribution schedule fields.
+
+    Called per-year before the pipeline processes periods. ESPP is expected
+    to be already resolved (by resolve_espp_optimal) or all-fixed.
+
+    Args:
+        net_cash_fn: ``fn(idx, gross, pretax_amount) -> net cash`` for a period.
+            Required to enforce ``min_take_home``; when omitted the floor is
+            skipped.
+        min_take_home: Floor on per-period take-home pay.
+        sign_on_gross: Sign-on bonus amount, if one is paid this year.
+        sign_on_pcts: Sign-on percentages keyed ``pretax``/``roth``/``aftertax``.
+            A float is a fixed rate whose dollars are deducted from the annual
+            target up front; ``"optimal"`` ties the bonus to the first
+            paycheck's rate, folding the bonus into the contribution budget.
+        sign_on_net_cash: Cash the bonus yields after withholding, used to cap
+            a tied rate so the bonus payout also respects the floor.
+
+    Returns:
+        Tuple of (ContributionSchedule with "optimal" replaced by floats,
+        dict of resolved sign-on percentages).
+    """
+    from paycheck.config_models import ContributionSchedule
+
+    schedule = year_config.contribution_schedule
+    dc = year_config.desired_contributions
+    limits = year_config.limits
+    num_periods = len(salary_per_period)
+    gross_list = _compute_gross_per_period(salary_per_period, pay_frequency)
+
+    cap_402g = float(limits.irs_402g_employee_deferral)
+    cap_415c = limits.irs_415c_annual_additions
+    include_employer = limits.include_employer_in_415c
+
+    # A sign-on percentage set to "optimal" tracks the first paycheck's rate, so
+    # the bonus is funded at that same rate. Modelling it as extra gross behind
+    # slot 0 makes one rate cover both, and folds the bonus into the budget.
+    pcts = sign_on_pcts or {}
+    has_bonus = sign_on_gross > 0 and num_periods > 0
+    tied = {
+        field: has_bonus and pcts.get(field) == "optimal"
+        for field in ("pretax", "roth", "aftertax")
+    }
+    fixed_sign_on = {
+        field: (
+            sign_on_gross * float(pcts.get(field) or 0.0)
+            if has_bonus and pcts.get(field) != "optimal" else 0.0
         )
+        for field in ("pretax", "roth", "aftertax")
+    }
 
-        for p, rate in zip(cycle_modifiable, rates):
-            idx = periods_data.index(p)
-            period_rates[idx] = rate
+    def _slot_gross(field: str) -> List[float]:
+        """Gross backing each rate slot, with the bonus folded into slot 0 when tied."""
+        slots = list(gross_list)
+        if tied[field]:
+            slots[0] += sign_on_gross
+        return slots
 
-        gap = assigned - remaining  # positive = overshoot, negative = undershoot
+    # Parse each 401k field
+    pretax_parsed = _parse_schedule_field(schedule.pretax_401k_pct, num_periods)
+    roth_parsed = _parse_schedule_field(schedule.roth_401k_pct, num_periods)
+    aftertax_parsed = _parse_schedule_field(schedule.aftertax_401k_pct, num_periods)
 
-        cycle_metadata.append({
-            "cycle": f"{cycle_key[0]}-{cycle_key[1]:02d}",
-            "is_cross_year": not is_in_year,
-            "num_fixed": len(cycle_fixed),
-            "num_modifiable": len(cycle_modifiable),
-            "target": target,
-            "fixed_contrib": fixed_contrib,
-            "remaining": remaining,
-            "assigned": assigned,
-            "gap": gap,
-        })
+    # Validate: "optimal" requires corresponding desired_contributions field
+    for parsed, sched_name, dc_val, dc_name in [
+        (pretax_parsed, "pretax_401k_pct", dc.pretax_401k, "pretax_401k"),
+        (roth_parsed, "roth_401k_pct", dc.roth_401k, "roth_401k"),
+        (aftertax_parsed, "aftertax_401k_pct", dc.aftertax_401k, "aftertax_401k"),
+    ]:
+        if any(v is None for v in parsed) and dc_val is None:
+            raise ValueError(
+                f"contribution_schedule.{sched_name} uses 'optimal' but "
+                f"desired_contributions.{dc_name} is not set. "
+                f"Set it to a dollar amount or 'limit'."
+            )
 
-    # Build the full ordered rate list
-    full_espp_pct = [period_rates[i] for i in range(len(periods_data))]
+    # Compute rate-derived fallbacks (extrapolate last fixed rate for optimal periods)
+    def _rate_derived_total(parsed: List[Optional[float]]) -> float:
+        last_fixed = 0.0
+        total = 0.0
+        for i, rate in enumerate(parsed):
+            if rate is not None:
+                total += gross_list[i] * rate
+                last_fixed = rate
+            else:
+                total += gross_list[i] * last_fixed
+        return total
+
+    fallback_pretax = _rate_derived_total(pretax_parsed)
+    fallback_roth = _rate_derived_total(roth_parsed)
+    fallback_aftertax = _rate_derived_total(aftertax_parsed)
+
+    # Resolve dollar targets
+    raw_pretax = _resolve_desired_dollar(dc.pretax_401k, fallback_pretax, cap_402g)
+    raw_roth = _resolve_desired_dollar(dc.roth_401k, fallback_roth, cap_402g)
+
+    # Cap to 402(g)
+    total_deferral = raw_pretax + raw_roth
+    if total_deferral > cap_402g:
+        ratio = cap_402g / total_deferral
+        target_pretax = raw_pretax * ratio
+        target_roth = raw_roth * ratio
+    else:
+        target_pretax = raw_pretax
+        target_roth = raw_roth
+
+    # The targets are annual totals covering payroll *and* the bonus, so the
+    # match follows from them directly.
+    projected_match = _compute_annual_match(target_pretax + target_roth, config)
+
+    if include_employer:
+        available_415c = cap_415c - target_pretax - target_roth - projected_match
+    else:
+        available_415c = cap_415c - target_pretax - target_roth
+
+    raw_aftertax = _resolve_desired_dollar(
+        dc.aftertax_401k, fallback_aftertax, max(0, available_415c)
+    )
+    target_aftertax = min(raw_aftertax, max(0, available_415c))
+
+    # Payroll enforces 402(g) on pre-tax + Roth together and 415(c) on the
+    # total, so a field can keep its rate past its target only when that
+    # target is the whole cap — not a smaller dollar amount, and not one side
+    # of a pre-tax/Roth split.
+    at_cap = {
+        "pretax": target_roth == 0 and abs(target_pretax - cap_402g) < 0.01,
+        "roth": target_pretax == 0 and abs(target_roth - cap_402g) < 0.01,
+        "aftertax": available_415c > 0 and abs(target_aftertax - available_415c) < 0.01,
+    }
+
+    # Resolve each field: fixed contributions + optimal assignment
+    def _resolve_field(parsed: List[Optional[float]], target: float,
+                       field: str) -> List[float]:
+        has_optimal = any(v is None for v in parsed)
+        if not has_optimal:
+            return [v for v in parsed]  # type: ignore
+
+        slots = _slot_gross(field)
+        # A fixed sign-on rate spends part of the target before payroll does.
+        fixed_contrib = fixed_sign_on[field] + sum(
+            slots[i] * parsed[i] for i in range(num_periods) if parsed[i] is not None
+        )
+        remaining = max(0.0, target - fixed_contrib)
+        opt_indices = [i for i in range(num_periods) if parsed[i] is None]
+        opt_gross = [slots[i] for i in opt_indices]
+        rates, _ = _assign_rates(remaining, opt_gross, prefer_overshoot=True)
+
+        result = [0.0 if rate is None else rate for rate in parsed]
+        for idx, rate in zip(opt_indices, rates):
+            result[idx] = rate
+        if at_cap[field]:
+            _hold_rate_where_cap_binds(
+                result, slots, set(opt_indices), target, fixed_sign_on[field]
+            )
+        return result
+
+    full_pretax = _resolve_field(pretax_parsed, target_pretax, "pretax")
+    full_roth = _resolve_field(roth_parsed, target_roth, "roth")
+    full_aftertax = _resolve_field(aftertax_parsed, target_aftertax, "aftertax")
+
+    # ESPP: pass through unchanged (already resolved or all-fixed)
+    espp_val = schedule.espp_pct
 
     logger.info(
-        f"ESPP optimal schedule: {len(cycle_metadata)} cycles, "
-        f"in-year target=${target_in_year:,.2f} (limit ${annual_limit:,.0f}), "
-        f"cross-year desired=${desired_cross_year:,.2f}"
+        f"Resolved 401k 'optimal' for {year}: pretax target=${target_pretax:,.0f}, "
+        f"roth target=${target_roth:,.0f}, aftertax target=${target_aftertax:,.0f}"
     )
-    for cm in cycle_metadata:
-        direction = "over" if cm["gap"] >= 0 else "under"
-        logger.info(
-            f"  {cm['cycle']}{' (carry-fwd)' if cm['is_cross_year'] else ''}: "
-            f"target=${cm['target']:,.2f}, fixed=${cm['fixed_contrib']:,.2f}, "
-            f"assigned=${cm['assigned']:,.2f} ({direction} ${abs(cm['gap']):,.2f})"
+
+    # Enforce the take-home floor. Hitting a dollar target is worthless if the
+    # resulting paycheck is negative, so contributions get trimmed to fit the
+    # cash that is actually available after withholding.
+    if net_cash_fn is not None:
+        espp_parsed = _parse_schedule_field(espp_val, num_periods)
+
+        # Largest fraction of gross Roth + after-tax can take from each slot
+        # while leaving take-home at the floor.
+        rate_caps = []
+        for i in range(num_periods):
+            espp_amt = gross_list[i] * (espp_parsed[i] or 0.0)
+            net_cash = net_cash_fn(i, gross_list[i], gross_list[i] * full_pretax[i])
+            cap = (net_cash - min_take_home - espp_amt) / gross_list[i]
+            rate_caps.append(max(0.0, cap))
+
+        # A tied slot funds the bonus at the same rate, and a bonus taxed at
+        # supplemental rates nets far less than a paycheck — so the bonus is
+        # usually the binding constraint on that shared rate.
+        if sign_on_net_cash is not None and (tied["roth"] or tied["aftertax"]):
+            bonus_cap = max(0.0, (sign_on_net_cash - min_take_home) / sign_on_gross)
+            rate_caps[0] = min(rate_caps[0], bonus_cap)
+
+        roth_slots = _slot_gross("roth")
+        at_slots = _slot_gross("aftertax")
+        roth_opt = {i for i in range(num_periods) if roth_parsed[i] is None}
+        at_opt = {i for i in range(num_periods) if aftertax_parsed[i] is None}
+
+        planned_roth = sum(roth_slots[i] * full_roth[i] for i in range(num_periods))
+        planned_aftertax = sum(
+            at_slots[i] * full_aftertax[i] for i in range(num_periods)
         )
 
-    return {
-        "espp_pct": full_espp_pct,
-        "metadata": {
-            "today": today.isoformat(),
-            "annual_limit": annual_limit,
-            "desired_in_year": desired_in_year,
-            "target_in_year": target_in_year,
-            "desired_cross_year": desired_cross_year,
-            "max_pct": max_pct,
-            "cycles": cycle_metadata,
-        },
+        _apply_take_home_floor(
+            full_roth, full_aftertax, rate_caps,
+            roth_opt_idx=roth_opt, aftertax_opt_idx=at_opt,
+        )
+
+        # Recover what the trim cost by moving it to slots with headroom. Roth
+        # goes first: its 402(g) room is scarcer and it is the better dollar.
+        _redistribute_shortfall(
+            full_roth, full_aftertax, roth_slots, rate_caps,
+            target_roth - fixed_sign_on["roth"], roth_opt,
+        )
+        _redistribute_shortfall(
+            full_aftertax, full_roth, at_slots, rate_caps,
+            target_aftertax - fixed_sign_on["aftertax"], at_opt,
+        )
+
+        final_roth = sum(roth_slots[i] * full_roth[i] for i in range(num_periods))
+        final_aftertax = sum(
+            at_slots[i] * full_aftertax[i] for i in range(num_periods)
+        )
+
+        if final_roth < planned_roth - 0.01 or final_aftertax < planned_aftertax - 0.01:
+            logger.warning(
+                f"{year}: contribution targets trimmed to keep take-home >= "
+                f"${min_take_home:,.2f}/period. "
+                f"Roth ${planned_roth:,.0f} -> ${final_roth:,.0f}, "
+                f"after-tax ${planned_aftertax:,.0f} -> ${final_aftertax:,.0f}. "
+                f"Shortfall vs target: "
+                f"${(planned_roth - final_roth) + (planned_aftertax - final_aftertax):,.0f}. "
+                f"There is not enough take-home pay to fund the requested amounts."
+            )
+
+    # Tied sign-on percentages take the first paycheck's resolved rate.
+    resolved_sign_on = {
+        "pretax": full_pretax[0] if tied["pretax"] else pcts.get("pretax", 0.0),
+        "roth": full_roth[0] if tied["roth"] else pcts.get("roth", 0.0),
+        "aftertax": full_aftertax[0] if tied["aftertax"] else pcts.get("aftertax", 0.0),
     }
+    if any(tied.values()):
+        logger.info(
+            f"Sign-on 401(k) matched to first paycheck for {year}: "
+            f"pretax={resolved_sign_on['pretax']:.1%}, "
+            f"roth={resolved_sign_on['roth']:.1%}, "
+            f"aftertax={resolved_sign_on['aftertax']:.1%}"
+        )
+
+    return ContributionSchedule(
+        pretax_401k_pct=full_pretax,
+        roth_401k_pct=full_roth,
+        aftertax_401k_pct=full_aftertax,
+        espp_pct=espp_val,
+    ), resolved_sign_on
